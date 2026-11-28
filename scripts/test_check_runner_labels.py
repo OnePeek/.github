@@ -285,6 +285,53 @@ class Rule2ReleaseForm(unittest.TestCase):
             self.assertNotEqual(run("public", "OnePeek/.github", "a.yml", own(ro)), [], ro)
 
 
+DYNAMIC = ("${{ vars.TEST_RUNNER == 'od' && 'onepeek-arm64-od' || vars.TEST_RUNNER == 'spot' && 'onepeek-arm64' || "
+           "github.run_attempt == '1' && 'onepeek-arm64' || 'onepeek-arm64-od' }}")
+
+
+class Rule2DynamicTestForm(unittest.TestCase):
+    """Founder 2026-11-29 (ci-runners.md section 5.3, row R1): a private repo's test job runs on spot on its first
+    attempt and on-demand on any re-run (spot_rerun.py's `gh run rerun --failed` raises run_attempt), unless the repo
+    variable TEST_RUNNER forces `od` or `spot`. Exactly that text, alone or behind the release guard."""
+
+    def test_the_dynamic_form_is_allowed_alone_and_behind_the_release_guard(self):
+        for trigger in ("pull_request", "push", "[pull_request, push, schedule]"):
+            self.assertEqual(run("private", "OnePeek/vanguard", "ci.yml", own(DYNAMIC, trigger=trigger)), [], trigger)
+        self.assertEqual(run("private", "OnePeek/vanguard", "ci.yml", own(release(DYNAMIC))), [])
+
+    def test_the_dynamic_form_keeps_the_fast_limit(self):
+        self.assertEqual(run("private", "OnePeek/vanguard", "ci.yml", own(DYNAMIC, "60")), [])
+        self.assertTrue(any("rule 3" in e for e in run("private", "OnePeek/vanguard", "ci.yml", own(DYNAMIC, "61"))))
+
+    def test_hostile_or_looser_dynamic_forms_are_refused(self):
+        body = DYNAMIC[4:-3]
+        bad = {
+            "unknown attempt falls to spot": body.replace("'onepeek-arm64' || 'onepeek-arm64-od'", "'onepeek-arm64-od' || 'onepeek-arm64'"),
+            "re-run stays on spot": body.replace("github.run_attempt == '1' && 'onepeek-arm64' || 'onepeek-arm64-od'", "'onepeek-arm64'"),
+            "attempt test before the override": "github.run_attempt == '1' && 'onepeek-arm64' || " + body,
+            "another variable": body.replace("vars.TEST_RUNNER", "vars.RUNNER"),
+            "a typo in the variable": body.replace("vars.TEST_RUNNER == 'od'", "vars.TEST_RUNER == 'od'"),
+            "an override to another label": body.replace("== 'spot' && 'onepeek-arm64'", "== 'spot' && 'onepeek-arm64-canary'"),
+            "no override": "github.run_attempt == '1' && 'onepeek-arm64' || 'onepeek-arm64-od'",
+            "a hosted tail": body.replace("|| 'onepeek-arm64-od'", "|| 'ubuntu-latest'"),
+            "the guard after the form": body + " || " + RELEASE_GUARD.rstrip(" |"),
+            "the guard twice": RELEASE_GUARD + RELEASE_GUARD + body,
+        }
+        for why, expr in bad.items():
+            errs = run("private", "OnePeek/vanguard", "ci.yml", own("${{ " + expr + " }}"))
+            self.assertTrue(any("rule 2" in e or "rule 7" in e for e in errs), (why, errs))
+
+    def test_the_release_guard_needs_a_pull_request_trigger(self):
+        errs = run("private", "OnePeek/vanguard", "ci.yml", own(release(DYNAMIC), trigger="push"))
+        self.assertTrue(any("rule 2" in e for e in errs), errs)
+
+    def test_a_public_repo_may_not_use_the_dynamic_form(self):
+        public = DYNAMIC.replace("vars.TEST_RUNNER", "inputs.runner")
+        for ro in (DYNAMIC, public):
+            self.assertNotEqual(run("public", "OnePeek/.github", "a.yml", reusable(ro)), [], ro)
+            self.assertNotEqual(run("public", "OnePeek/.github", "a.yml", own(ro)), [], ro)
+
+
 class Rule3Timeouts(unittest.TestCase):
     def test_missing_or_large_timeout_is_refused(self):
         for m, limit in ((FAST_PRIVATE, 60), (STATEFUL_PRIVATE, 150)):

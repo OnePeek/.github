@@ -18,7 +18,8 @@ and public repos pay no hosted minutes. The one way to it from a shared workflow
      `onepeek-arm64` and `onepeek-arm64-canary` directly. A `pull_request` workflow may put the release guard
      RELEASE_GUARD in front of a light or fast form, so every job of a release pull request runs on `onepeek-arm64-od`
      (sandbox.md section 7f items 5 and 8, R-E0-6); the job keeps the class of the form behind it. Exactly that text,
-     nowhere else.
+     nowhere else. A private test job may use the dynamic form DYNAMIC (founder 2026-11-29: spot on the first attempt,
+     on-demand on a re-run, the TEST_RUNNER variable forcing one), alone or behind RELEASE_GUARD; fast class.
   3. Every job that can run on `onepeek-*` sets `timeout-minutes`: at most 60 (fast, arm-build), 150 (stateful), or its
      named TIMEOUT_EXCEPTIONS entry. An expression (for example one that depends on an input) is read as its larger value,
      and only when it is made of `inputs.*` comparisons with a literal, `&&`, `||`, parentheses and bare integer
@@ -56,6 +57,12 @@ MAPPING_REPO = "OnePeek/.github"  # the only public repo whose workflow_call wor
 PUBLIC_HOSTED = "public-hosted"  # the reserved runner value: only a public repo's own CI passes it
 PUBLIC_HEAD = f"inputs.runner == '{PUBLIC_HOSTED}' && 'ubuntu-latest' || "
 RELEASE_GUARD = "github.base_ref == 'release' && 'onepeek-arm64-od' || "
+# The dynamic test form of a private repo (founder 2026-11-29; ci-runners.md section 5.3 and row R1): spot on the first
+# attempt, on-demand on any re-run (spot_rerun.py's `gh run rerun --failed` raises run_attempt), unless the repo variable
+# TEST_RUNNER forces `od` or `spot`; any other value, a typo included, keeps the dynamic choice, and an attempt that is
+# not '1' lands on on-demand. The fast class (its limit); RELEASE_GUARD may stand in front of it.
+DYNAMIC = ("vars.TEST_RUNNER == 'od' && 'onepeek-arm64-od' || vars.TEST_RUNNER == 'spot' && 'onepeek-arm64' || "
+           "github.run_attempt == '1' && 'onepeek-arm64' || 'onepeek-arm64-od'")
 HOSTED = re.compile(r"(?<![\w-])(?:ubuntu|macos|windows)-[\w.-]+")
 STATEFUL = "onepeek-arm64-od"  # the stateful class: one plain label, whatever the runner input says
 LIMITS = {"light": 30, "fast": 60, "arm-build": 60, "stateful": 150}
@@ -176,6 +183,8 @@ def classify(runs_on: object, var: str, allow_public_head: bool = False, allow_r
         expr = expr[len(PUBLIC_HEAD):]
     elif allow_release_guard and expr.startswith(RELEASE_GUARD):
         expr = expr[len(RELEASE_GUARD):]
+    if var == "vars.RUNNER" and expr == DYNAMIC:
+        return "fast"
     for cls, form in _forms(var).items():
         if expr == form:
             return cls
