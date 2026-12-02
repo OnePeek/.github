@@ -30,7 +30,9 @@ env:
 
 jobs:
   checks:
-    runs-on: ${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
+    # Spot on the first attempt, on-demand on a re-run (T99, BR25): spot_rerun.py re-runs a reclaimed job, which must not
+    # land on spot again (ci-runners.md section 5.3, the shared dynamic form; row R1).
+    runs-on: ${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || github.run_attempt == '1' && 'onepeek-arm64' || 'onepeek-arm64-od' }}
     timeout-minutes: 25
     steps:
       - name: Path detection (the paths input, pull requests only; delivery-pipelines section 9.1)

@@ -332,6 +332,50 @@ class Rule2DynamicTestForm(unittest.TestCase):
             self.assertNotEqual(run("public", "OnePeek/.github", "a.yml", own(ro)), [], ro)
 
 
+SHARED_DYNAMIC = ("${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || "
+                  "github.run_attempt == '1' && 'onepeek-arm64' || 'onepeek-arm64-od' }}")
+
+
+class Rule1SharedDynamicForm(unittest.TestCase):
+    """T99 (BR25): a fast job of OnePeek/.github's workflow_call workflows runs on spot on the caller run's first attempt
+    and on-demand on a re-run, canary kept, with or without the public head; nowhere else."""
+
+    def test_allowed_alone_and_behind_the_public_head(self):
+        for ro in (SHARED_DYNAMIC, "${{ " + HEAD + SHARED_DYNAMIC[4:]):
+            self.assertEqual(run("public", "OnePeek/.github", "a.yml", reusable(ro)), [], ro)
+
+    def test_keeps_the_fast_limit(self):
+        self.assertEqual(run("public", "OnePeek/.github", "a.yml", reusable(SHARED_DYNAMIC, "60")), [])
+        errs = run("public", "OnePeek/.github", "a.yml", reusable(SHARED_DYNAMIC, "61"))
+        self.assertTrue(any("rule 3" in e for e in errs), errs)
+
+    def test_refused_outside_the_shared_workflows(self):
+        private = SHARED_DYNAMIC.replace("inputs.runner", "vars.RUNNER")
+        for ro in (SHARED_DYNAMIC, private):
+            self.assertNotEqual(run("private", "OnePeek/onepeek-infra", "c.yml", own(ro)), [], ro)
+        self.assertNotEqual(run("public", "OnePeek/.github", "a.yml", own(SHARED_DYNAMIC)), [])
+        self.assertNotEqual(run("public", "OnePeek/plugin-owl", "a.yml", reusable(SHARED_DYNAMIC)), [])
+
+    def test_hostile_or_looser_forms_are_refused(self):
+        body = SHARED_DYNAMIC[4:-3]
+        bad = {
+            "re-run stays on spot": body.replace("|| 'onepeek-arm64-od'", "|| 'onepeek-arm64'"),
+            "first attempt on demand is a different form": body.replace("== '1' && 'onepeek-arm64' ||", "== '1' && 'onepeek-arm64-od' ||"),
+            "a vars override": "vars.TEST_RUNNER == 'od' && 'onepeek-arm64-od' || " + body,
+            "no canary": "github.run_attempt == '1' && 'onepeek-arm64' || 'onepeek-arm64-od'",
+            "a hosted tail": body.replace("|| 'onepeek-arm64-od'", "|| 'ubuntu-latest'"),
+            "the head twice": HEAD + HEAD + body,
+        }
+        for why, expr in bad.items():
+            errs = run("public", "OnePeek/.github", "a.yml", reusable("${{ " + expr + " }}"))
+            self.assertTrue(any("rule 1" in e or "rule 7" in e for e in errs), (why, errs))
+
+    def test_terraform_checks_uses_it(self):
+        wf = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "terraform-checks.yml"
+        self.assertIn(HEAD + SHARED_DYNAMIC[4:-3], wf.read_text())
+        self.assertEqual(lint.check_file(wf, "public", "OnePeek/.github"), [])
+
+
 class Rule3Timeouts(unittest.TestCase):
     def test_missing_or_large_timeout_is_refused(self):
         for m, limit in ((FAST_PRIVATE, 60), (STATEFUL_PRIVATE, 150)):
