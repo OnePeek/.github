@@ -9,13 +9,13 @@ import yaml
 import check_no_prerelease_deps as c
 
 
-def run(files):
+def run(files, *args, env=None):
     with tempfile.TemporaryDirectory() as d:
         for name, content in files.items():
             f = Path(d) / name
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(json.dumps(content) if isinstance(content, dict) else content)
-        return c.main([d])
+        return c.main([*args, d], env={} if env is None else env)
 
 
 class T(unittest.TestCase):
@@ -92,6 +92,46 @@ class T(unittest.TestCase):
             steps = yaml.safe_load((root / ".github/workflows" / wf).read_text())["jobs"][job]["steps"]
             self.assertIn("./_shared/actions/no-prerelease-deps", [s.get("uses") for s in steps], wf)
             self.assertNotIn("SPEC = re.compile", (root / ".github/workflows" / wf).read_text(), wf)
+
+
+NEXT_LOCK = "importers:\n  .:\n    dependencies:\n      '@onepeek/ui':\n        specifier: 1.0.0-next.20261101173547\n        version: 1.0.0-next.20261101173547\n"
+STABLE_LOCK = "importers:\n  .:\n    dependencies:\n      '@onepeek/ui':\n        specifier: ^1.0.0\n        version: 1.0.0(react@19.0.0-rc.1)\n      left-pad:\n        specifier: 2.0.0-beta.1\n        version: 2.0.0-beta.1\n"
+
+
+class ReleaseMode(unittest.TestCase):
+    """T112: on a pull request into release every prerelease of @onepeek/* fails (branching-and-delivery.md §4)."""
+
+    def test_next_dev_and_preview_versions_fail(self):
+        for spec in ("1.0.0-next.20261125121201", "0.3.1-dev.abc1234", "0.0.0-pr12.abc1234", "^1.0.0-next.1", "npm:@onepeek/ui@1.0.0-next.1"):
+            self.assertEqual(run({"package.json": {"dependencies": {"@onepeek/ui": spec}}}, "--mode", "release"), 1, spec)
+
+    def test_dist_tags_other_than_latest_fail(self):
+        for spec in ("next", "pr-3", "beta"):
+            self.assertEqual(run({"package.json": {"dependencies": {"@onepeek/ui": spec}}}, "--mode", "release"), 1, spec)
+        self.assertEqual(run({"package.json": {"dependencies": {"@onepeek/ui": "latest"}}}, "--mode", "release"), 0)
+
+    def test_overrides_catalog_and_lockfile_forms_fail(self):
+        self.assertEqual(run({"package.json": {"pnpm": {"overrides": {"@onepeek/tokens": "1.0.0-next.1"}}}}, "--mode", "release"), 1)
+        self.assertEqual(run({"pnpm-workspace.yaml": "catalog:\n  '@onepeek/ui': next\n"}, "--mode", "release"), 1)
+        self.assertEqual(run({"package.json": {"dependencies": {"@onepeek/ui": "catalog:"}}, "pnpm-lock.yaml": NEXT_LOCK}, "--mode", "release"), 1)
+
+    def test_stable_workspace_and_other_prereleases_pass(self):
+        for spec in ("1.0.0", "^1.0.0", "~0.3.1", "workspace:*", "workspace:^", "catalog:"):
+            self.assertEqual(run({"package.json": {"dependencies": {"@onepeek/ui": spec}}}, "--mode", "release"), 0, spec)
+        self.assertEqual(run({"package.json": {"dependencies": {"left-pad": "2.0.0-beta.1"}}, "pnpm-lock.yaml": STABLE_LOCK}, "--mode", "release"), 0)
+
+    def test_dev_mode_still_allows_next(self):
+        self.assertEqual(run({"pnpm-lock.yaml": NEXT_LOCK}, "--mode", "dev"), 0)
+        self.assertEqual(run({"pnpm-lock.yaml": NEXT_LOCK}), 0)
+
+    def test_mode_follows_the_pull_request_base(self):
+        self.assertEqual(run({"pnpm-lock.yaml": NEXT_LOCK}, env={"GITHUB_BASE_REF": "release"}), 1)
+        self.assertEqual(run({"pnpm-lock.yaml": NEXT_LOCK}, env={"GITHUB_BASE_REF": "dev"}), 0)
+        self.assertEqual(run({"pnpm-lock.yaml": NEXT_LOCK}, "--mode", "dev", env={"GITHUB_BASE_REF": "release"}), 0)
+
+    def test_unknown_mode_fails(self):
+        self.assertEqual(run({"pnpm-lock.yaml": STABLE_LOCK}, "--mode", "prod"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
