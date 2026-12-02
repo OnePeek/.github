@@ -12,9 +12,10 @@
 # Every preprod artefact is keyed on the commit, sha-<12> (foundation-playbook §5.2, decision 159): the image tag, the
 # web-assets folder, the SSM release record and the task-definition tags. The version (the next version after the latest
 # v* tag reachable from the commit, by release-tag.yml's rule; v0.1.0 when none; REL-AUTOTAG, founder 2026-11-18) is
-# image metadata, the API client prerelease and the notices; after a successful release (clean rollout, smoke and alarm
-# check) the tag job tags the released commit v<version> in the caller repo (contents: write), never after a failed or
-# rolled-back run. The GitHub release and the stable API client stay with promotion (promote.yml, UC-DEL-003).
+# image metadata, the stable API client version and the notices; after a successful release (clean rollout, smoke and
+# alarm check) the tag job tags the released commit v<version> in the caller repo (contents: write), never after a failed
+# or rolled-back run. Until launch the release is the promotion, so the backend's api-client job publishes
+# @onepeek/api-client@<version> under latest (T112); the GitHub release stays with promote.yml (UC-DEL-003).
 #
 # Provisional (delivery-pipelines §16 "Decided before building"): ARM64 images are built with QEMU on GitHub's
 # standard runners (Q1), natively on ARM64 runners when the runner input picks them (ci-runners.md section 5.3); team notices go to the run summary and the GitHub deployment record (preprod has no release page, playbook §5.2), and one Slack message per release to #deploys (below).
@@ -6436,12 +6437,14 @@ jobs:
           lock_finish
 
   api-client:
-    # Backend only, after a clean watch: @onepeek/api-client, generated from the committed OpenAPI file, published to
-    # GitHub Packages as the prerelease <next>-dev.<sha7> under the next dist-tag (UC-DEL-001 row 11); promote.yml
-    # publishes <version> under latest. Its own job so that only this one holds packages: write (least privilege), and
-    # after finish so the unlock never waits for the npm publish. Never for prod, which the prepare job refuses.
+    # Backend only, after a successful release (the tag job's rule: clean watch, nothing rolled back):
+    # @onepeek/api-client, generated from the committed OpenAPI file, published to GitHub Packages as the stable
+    # <version> (the release's x.y.z, the same as its v<x.y.z> tag) under latest (UC-DEL-001 row 11, T112: until launch
+    # the release is the promotion). A version already published (a re-run, or RV-115) is skipped with a notice. Its
+    # own job so that only this one holds packages: write (least privilege), and after finish so the unlock never waits
+    # for the npm publish. Never for prod, which the prepare job refuses.
     needs: [prepare, finish]
-    if: ${{ !cancelled() && !inputs.dry-run && inputs.image == 'backend' && needs.finish.outputs.watch == 'success' }}
+    if: ${{ !cancelled() && !inputs.dry-run && inputs.image == 'backend' && needs.finish.result == 'success' && needs.finish.outputs.watch == 'success' && needs.finish.outputs.rollback != 'success' }}
     runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
     timeout-minutes: 15
     permissions:
@@ -6469,18 +6472,20 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm generate
           pnpm build
-      - name: Publish the prerelease under next
+      - name: Publish the stable version under latest
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          version="${VERSION}-dev.${GITHUB_SHA::7}"
-          name=$(npm pkg get name | tr -d '"')
-          if npm view "${name}@${version}" version >/dev/null 2>&1; then
-            echo "${name}@${version} is already published (a re-run of this commit); nothing to do."; exit 0
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The version '${VERSION}' is not x.y.z: no API client is published."; exit 1
           fi
-          npm pkg set version="${version}"
-          pnpm publish --tag next --no-git-checks --access restricted
+          name=$(npm pkg get name | tr -d '"')
+          if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+            echo "::notice::${name}@${VERSION} is already published (a re-run, or a queued release that reused the version, RV-115); nothing to do."; exit 0
+          fi
+          npm pkg set version="${VERSION}"
+          pnpm publish --tag latest --no-git-checks --access restricted
 
   tag:
     # REL-AUTOTAG (founder 2026-11-18): after a successful release only (the finish job succeeded with a clean alarm

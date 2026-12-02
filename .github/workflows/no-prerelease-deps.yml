@@ -1,5 +1,6 @@
-# Shared: a pull request into dev or release must not depend on a preview version of an @onepeek/* package
-# (founder decision 146). Previews (0.0.0-pr<N>.<sha>) are per pull request; merge the producer first. Called by Node repos.
+# Shared: a pull request into dev must not depend on a preview version of an @onepeek/* package (founder decision 146;
+# previews 0.0.0-pr<N>.<sha> are per pull request, merge the producer first); a pull request into release must not
+# depend on any prerelease of one (T112: -next, -dev., a dist-tag other than latest). Called by Node repos.
 # The step is actions/no-prerelease-deps (scripts/check_no_prerelease_deps.py) at the commit the caller pins this
 # workflow to; fast-checks.yml runs the same action as one step of its `fast` job (decision 180).
 name: no-prerelease-deps
