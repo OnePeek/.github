@@ -2480,7 +2480,9 @@ jobs:
           # for the backend, then the services). Each order is rolled and stable before the next.
           # A daemon rolls only on change (aws-stack §6.3, T128): it is left out, so neither rolled, recorded in previous
           # nor put back, only when its running revision's tags sidecar-fingerprint and template-sha256 both equal this
-          # image's fingerprint (E7) and the sha256 of its template now. Anything missing or unreadable rolls it.
+          # image's fingerprint (E7) and the sha256 of its template now, and the image it runs is still among the newest
+          # SKIP_KEEP_NEWEST sha- builds in ECR (the lifecycle keeps 15: a daemon left longer on an old build would fail to
+          # pull it on its next start). Anything missing or unreadable rolls it.
           aws s3 cp "s3://${NAME}-deploy/taskdef/index.json" index.json --only-show-errors
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import hashlib, json, os, re, subprocess, sys
@@ -2501,6 +2503,16 @@ jobs:
           fingerprint = os.environ.get("SIDECAR_FINGERPRINT", "")
           def aws(*args):
               return subprocess.run(["aws", *args], check=True, capture_output=True).stdout
+          SKIP_KEEP_NEWEST = 10
+          newest = None
+          def recent_digests():
+              # The digests of the newest SKIP_KEEP_NEWEST sha- builds of this image (the CLI pages through all of them).
+              found = json.loads(aws("ecr", "describe-images", "--repository-name", "%s/%s" % (os.environ["NAME"], os.environ["IMAGE"]),
+                                     "--filter", "tagStatus=TAGGED", "--output", "json"))
+              builds = [d for d in found.get("imageDetails") or []
+                        if any(str(t).startswith("sha-") for t in d.get("imageTags") or [])]
+              builds.sort(key=lambda d: str(d.get("imagePushedAt")), reverse=True)
+              return {d["imageDigest"] for d in builds[:SKIP_KEEP_NEWEST]}
           daemon_tags, skipped = {}, []
           for e in [e for e in rolled if e["kind"] == "daemon"]:
               svc = e["service"]
@@ -2517,15 +2529,24 @@ jobs:
               try:
                   td = aws("ecs", "describe-services", "--cluster", os.environ["NAME"], "--services", svc,
                            "--query", "services[0].taskDefinition", "--output", "text").decode().strip()
-                  have = {}
+                  have, images = {}, []
                   if td and td != "None":
                       described = json.loads(aws("ecs", "describe-task-definition", "--task-definition", td, "--include", "TAGS", "--output", "json"))
                       have = {t.get("key"): t.get("value") for t in described.get("tags") or [] if isinstance(t, dict)}
+                      images = [c.get("image") for c in (described.get("taskDefinition") or {}).get("containerDefinitions") or []]
               except (subprocess.CalledProcessError, OSError, ValueError, AttributeError):
                   print("%s rolls: its running revision could not be read." % svc, file=sys.stderr); continue
               changed = sorted(k for k, v in want.items() if have.get(k) != v)
               if changed:
                   print("%s rolls: changed or not recorded: %s." % (svc, ", ".join(changed)), file=sys.stderr); continue
+              mine = "/%s/%s@" % (os.environ["NAME"], os.environ["IMAGE"])
+              running = {i.split("@", 1)[1] for i in images if isinstance(i, str) and mine in i}
+              try:
+                  newest = recent_digests() if newest is None else newest
+              except (subprocess.CalledProcessError, OSError, ValueError, AttributeError, KeyError):
+                  print("%s rolls: the image builds in ECR could not be read." % svc, file=sys.stderr); continue
+              if not running or not running <= newest:
+                  print("%s rolls: the image it runs is not among the newest %d builds." % (svc, SKIP_KEEP_NEWEST), file=sys.stderr); continue
               print("%s is skipped: its sidecar code and template are unchanged (%s)." % (svc, td.rsplit("/", 1)[-1]), file=sys.stderr)
               skipped.append(svc)
           rolled = [e for e in rolled if e["service"] not in skipped]
