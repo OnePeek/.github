@@ -891,6 +891,136 @@ def families(index: dict, image: str = "backend"):
     return out, dict(line.split("=", 1) for line in output.splitlines())
 
 
+FP = "c" * 64
+
+
+DAEMON_DIGEST = "sha256:" + "1" * 64
+
+
+def ecr_builds(count: int = 15, running_at: int = 0) -> list:
+    """count sha- builds, newest first; the daemons' running image is the one at position running_at."""
+    digests = ["sha256:%064x" % (i + 100) for i in range(count)]
+    if running_at is not None and running_at < count:
+        digests[running_at] = DAEMON_DIGEST
+    return [{"imageDigest": d, "imageTags": ["sha-%012x" % i], "imagePushedAt": "2026-12-%02dT00:00:00+00:00" % (28 - i)}
+            for i, d in enumerate(digests)] + [{"imageDigest": "sha256:" + "f" * 64, "imageTags": ["buildcache"],
+                                               "imagePushedAt": "2026-12-30T00:00:00+00:00"}]
+
+
+def daemon_families(running_tags: dict, fingerprint: str = FP, template_fails: str = "", describe_fails: str = "",
+                    builds: list | None = None, ecr_fails: bool = False):
+    """The index step with a running revision per daemon whose tags are running_tags[svc] (T128, aws-stack §6.3)."""
+    builds = ecr_builds() if builds is None else builds
+    def tpl(svc: str) -> str:
+        return f"*\"taskdef/{svc}.json\"*) " + ("exit 1" if svc == template_fails else f"printf '%s' tmpl-{svc}") + ";;"
+    def desc(svc: str) -> str:
+        if svc == describe_fails:
+            return f"*\"task-definition/{svc}:\"*) exit 254;;"
+        tags = [{"key": k, "value": v} for k, v in running_tags.get(svc, {}).items()]
+        image = "1.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/backend@" + DAEMON_DIGEST
+        td = {"containerDefinitions": [{"name": svc, "image": "mirror/" + svc}, {"name": "config", "image": image}]}
+        return f"*\"task-definition/{svc}:\"*) echo '{json.dumps({'taskDefinition': td, 'tags': tags})}';;"
+    aws = "case \"$*\" in\n" + f"""*"taskdef/index.json"*) echo '{json.dumps(INDEX)}' > index.json;;
+{tpl("pgbouncer")}
+{tpl("valkey")}
+*"describe-services"*"pgbouncer"*) echo arn:aws:ecs:ap-south-1:1:task-definition/pgbouncer:7;;
+*"describe-services"*"valkey"*) echo arn:aws:ecs:ap-south-1:1:task-definition/valkey:4;;
+{desc("pgbouncer")}
+{desc("valkey")}
+*"ecr describe-images"*"onepeek-preprod/backend"*) {"exit 254" if ecr_fails else "echo '" + json.dumps({"imageDetails": builds}) + "'"};;
+esac"""
+    out, _, output = run_step(step("deploy", "The families this image rolls"), aws, {"SIDECAR_FINGERPRINT": fingerprint})
+    return out, dict(line.split("=", 1) for line in output.splitlines())
+
+
+def tags_for(svc: str, fingerprint: str = FP) -> dict:
+    import hashlib
+    return {"sidecar-fingerprint": fingerprint, "template-sha256": hashlib.sha256(f"tmpl-{svc}".encode()).hexdigest()}
+
+
+class DaemonsRollOnlyOnChange(unittest.TestCase):
+    """T128: a backend release leaves pgbouncer and valkey running when neither their sidecar code nor template changed."""
+
+    def test_both_unchanged_are_skipped_and_never_recorded(self):
+        out, output = daemon_families({"pgbouncer": tags_for("pgbouncer"), "valkey": tags_for("valkey")})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(output["groups"]), [["api", "worker"]])
+        self.assertEqual(json.loads(output["services"]), ["api", "worker"])
+        self.assertEqual(json.loads(output["daemon-tags"]), {})
+        self.assertIn("pgbouncer is skipped", out.stderr)
+
+    def test_a_changed_fingerprint_or_template_rolls_only_that_daemon(self):
+        out, output = daemon_families({"pgbouncer": tags_for("pgbouncer", "d" * 64), "valkey": tags_for("valkey")})
+        self.assertEqual(json.loads(output["groups"]), [["pgbouncer"], ["api", "worker"]])
+        self.assertEqual(json.loads(output["daemon-tags"]), {"pgbouncer": tags_for("pgbouncer")})
+        stale = {**tags_for("valkey"), "template-sha256": "0" * 64}
+        out, output = daemon_families({"pgbouncer": tags_for("pgbouncer"), "valkey": stale})
+        self.assertEqual(json.loads(output["groups"]), [["valkey"], ["api", "worker"]])
+        self.assertIn("template-sha256", out.stderr)
+
+    def test_an_image_near_the_ecr_keep_window_rolls(self):
+        """The lifecycle keeps 15 sha- builds: a daemon skipped on an older one would fail to pull it on its next start."""
+        same = {"pgbouncer": tags_for("pgbouncer"), "valkey": tags_for("valkey")}
+        out, output = daemon_families(same, builds=ecr_builds(running_at=9))
+        self.assertEqual(json.loads(output["groups"]), [["api", "worker"]], out.stderr)
+        for position in (10, 14, None):
+            out, output = daemon_families(same, builds=ecr_builds(running_at=position))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(output["groups"]), [["pgbouncer", "valkey"], ["api", "worker"]])
+            self.assertIn("not among the newest 10 builds", out.stderr)
+
+    def test_unreadable_ecr_builds_roll(self):
+        out, output = daemon_families({"pgbouncer": tags_for("pgbouncer"), "valkey": tags_for("valkey")}, ecr_fails=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(output["groups"]), [["pgbouncer", "valkey"], ["api", "worker"]])
+        self.assertIn("could not be read", out.stderr)
+
+    def test_untagged_revisions_roll_once(self):
+        out, output = daemon_families({})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(output["groups"]), [["pgbouncer", "valkey"], ["api", "worker"]])
+        self.assertEqual(json.loads(output["daemon-tags"]), {"pgbouncer": tags_for("pgbouncer"), "valkey": tags_for("valkey")})
+
+    def test_no_fingerprint_rolls_and_records_only_the_template(self):
+        out, output = daemon_families({"pgbouncer": tags_for("pgbouncer"), "valkey": tags_for("valkey")}, fingerprint="")
+        self.assertEqual(json.loads(output["groups"]), [["pgbouncer", "valkey"], ["api", "worker"]])
+        self.assertNotIn("sidecar-fingerprint", json.loads(output["daemon-tags"])["pgbouncer"])
+
+    def test_an_unreadable_template_or_revision_rolls(self):
+        same = {"pgbouncer": tags_for("pgbouncer"), "valkey": tags_for("valkey")}
+        out, output = daemon_families(same, template_fails="pgbouncer")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(output["groups"]), [["pgbouncer"], ["api", "worker"]])
+        out, output = daemon_families(same, describe_fails="valkey")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(output["groups"]), [["valkey"], ["api", "worker"]])
+
+    def test_the_roll_writes_the_tags_on_the_daemon_revision(self):
+        aws = """case "$*" in
+*"s3 cp"*) echo '{"family": "f", "containerDefinitions": [{"name": "c"}]}';;
+esac"""
+        roll = step("deploy", "Verify, render, register and update each order")
+        script = roll.split('if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: rendered')[0] + "cat td-pgbouncer.json; echo; cat td-api.json; echo\n"
+        out, _, _ = run_step(script, aws, {
+            "IMAGE_REF": REF, "SIGNING_KEY": "k", "DRY_RUN": "true", "GITHUB_RUN_ID": "9", "ALLOW_DROP": "",
+            "ORDERS": '[["pgbouncer"], ["api"]]', "DAEMON_TAGS": json.dumps({"pgbouncer": tags_for("pgbouncer")}),
+        })
+        self.assertEqual(out.returncode, 0, out.stderr)
+        pgb, api = [json.loads(line) for line in out.stdout.strip().splitlines()[-2:]]
+        self.assertEqual({t["key"]: t["value"] for t in pgb["tags"]}["sidecar-fingerprint"], FP)
+        self.assertIn("commit", {t["key"] for t in pgb["tags"]})
+        self.assertNotIn("sidecar-fingerprint", {t["key"] for t in api["tags"]})
+
+    def test_e7_states_only_a_well_formed_fingerprint(self):
+        e7 = step("deploy", "E7.")
+        for listed, want in ((f'{{"services": [], "sidecar_fingerprint": "{FP}"}}', FP),
+                             ('{"services": [], "sidecar_fingerprint": "nope"}', ""), ('{"services": []}', "")):
+            out, _, output = run_step(e7, "", {"SERVICES": "[]", "IMAGE_REF": REF, "REGISTRY": "r"},
+                                      extra_stubs={"docker": f"if [ \"$1\" = run ]; then echo '{listed}'; fi"})
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn(f"sidecar-fingerprint={want}\n", output)
+
+
 class RolloutOrder(unittest.TestCase):
     def test_daemons_first_then_services_never_one_offs_never_other_images(self):
         out, output = families(INDEX)
@@ -1817,7 +1947,7 @@ class VerifyRollsBack(unittest.TestCase):
         # previous is recorded right before the rollout: a failed migrate, assets or E7 never rolls back.
         names = [s.get("id") or s.get("name", "") for s in RELEASE["jobs"]["deploy"]["steps"]]
         self.assertEqual(names.index("previous") + 1, names.index("roll"))
-        for before in ("Verify, render, register and run the migrate", "Copy /app/dist/assets", "E7."):
+        for before in ("Verify, render, register and run the migrate", "Copy /app/dist/assets", "e7"):  # E7's id
             self.assertLess(names.index(next(n for n in names if n.startswith(before))), names.index("previous"))
         self.assertEqual(RELEASE["jobs"]["deploy"]["outputs"]["previous"], "${{ steps.previous.outputs.previous }}")
 

@@ -2450,6 +2450,7 @@ jobs:
           PY
       - name: E7. The services file must only name services the image can run (backend only)
         timeout-minutes: 10
+        id: e7
         if: ${{ inputs.image == 'backend' }}
         env:
           SERVICES: ${{ steps.file.outputs.services }}
@@ -2463,17 +2464,29 @@ jobs:
           missing = [s for s in json.loads(os.environ['SERVICES']) if s.replace('-', '_') not in can and s not in can]
           if missing:
               raise SystemExit('The services file names services this image cannot run: ' + ', '.join(missing))"
+          # The sidecar fingerprint (aws-stack §16 "Sidecars run the backend image", T128): the daemons roll only when it
+          # or their template changed. An image without one, or a malformed one, gives none, and the daemons roll.
+          LISTED="${listed}" python3 -c "
+          import json, os, re
+          value = json.loads(os.environ['LISTED']).get('sidecar_fingerprint')
+          print('sidecar-fingerprint=' + (value if isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) else ''))" >> "$GITHUB_OUTPUT"
       - name: The families this image rolls, in order (taskdef/index.json, aws-stack §6.3 "Task definition index")
         timeout-minutes: 2
         id: index
         env:
           IMAGE: ${{ inputs.image }}
+          SIDECAR_FINGERPRINT: ${{ steps.e7.outputs.sidecar-fingerprint }}
         run: |
           # Every family whose image is this one, never a one-off; lowest order first (the daemons pgbouncer and valkey at 0
           # for the backend, then the services). Each order is rolled and stable before the next.
+          # A daemon rolls only on change (aws-stack §6.3, T128): it is left out, so neither rolled, recorded in previous
+          # nor put back, only when its running revision's tags sidecar-fingerprint and template-sha256 both equal this
+          # image's fingerprint (E7) and the sha256 of its template now, and the image it runs is still among the newest
+          # SKIP_KEEP_NEWEST sha- builds in ECR (the lifecycle keeps 15: a daemon left longer on an old build would fail to
+          # pull it on its next start). Anything missing or unreadable rolls it.
           aws s3 cp "s3://${NAME}-deploy/taskdef/index.json" index.json --only-show-errors
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os, re
+          import hashlib, json, os, re, subprocess, sys
           index = json.load(open("index.json"))
           kinds = {"service", "daemon", "one-off"}
           name = re.compile(r"^[a-z0-9-]+$")
@@ -2488,11 +2501,62 @@ jobs:
           if dupes:
               raise SystemExit("taskdef/index.json names a service twice: " + ", ".join(dupes))
           rolled = [e for e in index.values() if e.get("image") == os.environ["IMAGE"] and e["kind"] != "one-off"]
+          fingerprint = os.environ.get("SIDECAR_FINGERPRINT", "")
+          def aws(*args):
+              return subprocess.run(["aws", *args], check=True, capture_output=True).stdout
+          SKIP_KEEP_NEWEST = 10
+          newest = None
+          def recent_digests():
+              # The digests of the newest SKIP_KEEP_NEWEST sha- builds of this image (the CLI pages through all of them).
+              found = json.loads(aws("ecr", "describe-images", "--repository-name", "%s/%s" % (os.environ["NAME"], os.environ["IMAGE"]),
+                                     "--filter", "tagStatus=TAGGED", "--output", "json"))
+              builds = [d for d in found.get("imageDetails") or []
+                        if any(str(t).startswith("sha-") for t in d.get("imageTags") or [])]
+              builds.sort(key=lambda d: str(d.get("imagePushedAt")), reverse=True)
+              return {d["imageDigest"] for d in builds[:SKIP_KEEP_NEWEST]}
+          daemon_tags, skipped = {}, []
+          for e in [e for e in rolled if e["kind"] == "daemon"]:
+              svc = e["service"]
+              try:
+                  template = hashlib.sha256(aws("s3", "cp", "s3://%s-deploy/taskdef/%s.json" % (os.environ["NAME"], svc), "-")).hexdigest()
+              except (subprocess.CalledProcessError, OSError):
+                  print("%s rolls: its template could not be read here." % svc, file=sys.stderr); continue
+              want = {"template-sha256": template}
+              if fingerprint:
+                  want["sidecar-fingerprint"] = fingerprint
+              daemon_tags[svc] = want
+              if not fingerprint:
+                  print("%s rolls: the image states no sidecar fingerprint." % svc, file=sys.stderr); continue
+              try:
+                  td = aws("ecs", "describe-services", "--cluster", os.environ["NAME"], "--services", svc,
+                           "--query", "services[0].taskDefinition", "--output", "text").decode().strip()
+                  have, images = {}, []
+                  if td and td != "None":
+                      described = json.loads(aws("ecs", "describe-task-definition", "--task-definition", td, "--include", "TAGS", "--output", "json"))
+                      have = {t.get("key"): t.get("value") for t in described.get("tags") or [] if isinstance(t, dict)}
+                      images = [c.get("image") for c in (described.get("taskDefinition") or {}).get("containerDefinitions") or []]
+              except (subprocess.CalledProcessError, OSError, ValueError, AttributeError):
+                  print("%s rolls: its running revision could not be read." % svc, file=sys.stderr); continue
+              changed = sorted(k for k, v in want.items() if have.get(k) != v)
+              if changed:
+                  print("%s rolls: changed or not recorded: %s." % (svc, ", ".join(changed)), file=sys.stderr); continue
+              mine = "/%s/%s@" % (os.environ["NAME"], os.environ["IMAGE"])
+              running = {i.split("@", 1)[1] for i in images if isinstance(i, str) and mine in i}
+              try:
+                  newest = recent_digests() if newest is None else newest
+              except (subprocess.CalledProcessError, OSError, ValueError, AttributeError, KeyError):
+                  print("%s rolls: the image builds in ECR could not be read." % svc, file=sys.stderr); continue
+              if not running or not running <= newest:
+                  print("%s rolls: the image it runs is not among the newest %d builds." % (svc, SKIP_KEEP_NEWEST), file=sys.stderr); continue
+              print("%s is skipped: its sidecar code and template are unchanged (%s)." % (svc, td.rsplit("/", 1)[-1]), file=sys.stderr)
+              skipped.append(svc)
+          rolled = [e for e in rolled if e["service"] not in skipped]
           groups = [[e["service"] for e in rolled if e["order"] == order] for order in sorted({e["order"] for e in rolled})]
           if not groups:
               raise SystemExit("taskdef/index.json names no family with image " + os.environ["IMAGE"])
           print("groups=" + json.dumps(groups))
           print("services=" + json.dumps([s for g in groups for s in g]))
+          print("daemon-tags=" + json.dumps({s: v for s, v in daemon_tags.items() if s not in skipped}))
           PY
       - name: The gateway routes (backend only, additive within a release; the gateway reloads within 30 s)
         timeout-minutes: 5
@@ -3372,6 +3436,7 @@ jobs:
           SIGNING_KEY: ${{ inputs.signing-key }}
           VERSION: "" # the version tag is added only on promotion to prod (playbook §5.2)
           ORDERS: ${{ steps.index.outputs.groups }}
+          DAEMON_TAGS: ${{ steps.index.outputs.daemon-tags }}
           ALLOW_DROP: ${{ inputs.allow-drop }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
@@ -3553,6 +3618,15 @@ jobs:
               render "${svc}" "${mode}" > "td-${svc}.json"; count=$((count + 1))
             done
           done 3< groups.txt
+          # A daemon's revision records what it was rolled for (T128): the next backend release skips it while both match.
+          DAEMON_TAGS="${DAEMON_TAGS:-}" python3 -c '
+          import json, os
+          for svc, tags in json.loads(os.environ["DAEMON_TAGS"] or "{}").items():
+              path = "td-%s.json" % svc
+              if os.path.exists(path):
+                  doc = json.load(open(path))
+                  doc["tags"] = [t for t in doc.get("tags", []) if t["key"] not in tags] + [{"key": k, "value": v} for k, v in sorted(tags.items())]
+                  json.dump(doc, open(path, "w"))'
           if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: rendered ${count} task definitions; signature verified."; exit 0; fi
           roll_end=$((SECONDS + 2400))   # every order together within 40 minutes (the step's limit is 45), each at most 25 (F661)
           while read -r group <&3; do
