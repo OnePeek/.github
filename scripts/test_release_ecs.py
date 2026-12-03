@@ -1454,27 +1454,37 @@ class Notify(unittest.TestCase):
 
 
 class ApiClient(unittest.TestCase):
-    def test_preprod_publishes_the_dev_prerelease_under_next(self):
-        script = step("api-client", "Publish the prerelease under next")
+    def test_the_release_publishes_the_stable_version_under_latest(self):
+        # T112: until launch the release is the promotion (UC-DEL-001 row 11).
+        script = step("api-client", "Publish the stable version under latest")
         npm = 'case "$*" in *"pkg get name"*) echo \'"@onepeek/api-client"\';; *view*) exit 1;; esac'
         out, calls, _ = run_step(script, "", {"VERSION": "1.2.3", "GITHUB_SHA": "abcdef1234567890"}, extra_stubs={"npm": npm, "pnpm": ""})
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("npm pkg set version=1.2.3-dev.abcdef1", calls)
-        self.assertIn("pnpm publish --tag next", calls)
-        self.assertNotIn("latest", calls)
+        self.assertIn("npm pkg set version=1.2.3\n", calls + "\n")
+        self.assertIn("pnpm publish --tag latest", calls)
+        self.assertNotIn("--tag next", calls)
+        self.assertNotIn("-dev.", calls)
 
-    def test_a_rerun_of_a_published_commit_is_a_no_op(self):
-        script = step("api-client", "Publish the prerelease under next")
-        npm = 'case "$*" in *"pkg get name"*) echo \'"@onepeek/api-client"\';; *view*) echo 1.2.3-dev.abcdef1;; esac'
+    def test_an_already_published_version_is_a_no_op(self):
+        script = step("api-client", "Publish the stable version under latest")
+        npm = 'case "$*" in *"pkg get name"*) echo \'"@onepeek/api-client"\';; *view*) echo 1.2.3;; esac'
         out, calls, _ = run_step(script, "", {"VERSION": "1.2.3", "GITHUB_SHA": "abcdef1234567890"}, extra_stubs={"npm": npm, "pnpm": ""})
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("npm view @onepeek/api-client@1.2.3-dev.abcdef1 version", calls)
+        self.assertIn("npm view @onepeek/api-client@1.2.3 version", calls)
+        self.assertNotIn("pnpm publish", calls)
+
+    def test_a_version_that_is_not_x_y_z_publishes_nothing(self):
+        script = step("api-client", "Publish the stable version under latest")
+        npm = 'case "$*" in *"pkg get name"*) echo \'"@onepeek/api-client"\';; *view*) exit 1;; esac'
+        out, calls, _ = run_step(script, "", {"VERSION": "1.2.3-rc.1", "GITHUB_SHA": "abcdef1234567890"}, extra_stubs={"npm": npm, "pnpm": ""})
+        self.assertNotEqual(out.returncode, 0)
         self.assertNotIn("pnpm publish", calls)
 
     def test_it_is_its_own_job_after_finish_for_a_clean_backend_watch_only(self):
         job = RELEASE["jobs"]["api-client"]
         self.assertEqual(needs_of("api-client"), ["prepare", "finish"])
-        for part in ("!cancelled()", "!inputs.dry-run", "inputs.image == 'backend'", "needs.finish.outputs.watch == 'success'"):
+        for part in ("!cancelled()", "!inputs.dry-run", "inputs.image == 'backend'", "needs.finish.result == 'success'",
+                     "needs.finish.outputs.watch == 'success'", "needs.finish.outputs.rollback != 'success'"):
             self.assertIn(part, job["if"])
         self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
         self.assertEqual(job["defaults"]["run"]["working-directory"], "clients/typescript")
