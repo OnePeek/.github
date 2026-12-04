@@ -135,6 +135,73 @@ class Results(Case):
         self.assertEqual(code, 1)
         self.assertIn("both warn and skippable", text)
 
+    def test_a_job_that_passed_on_a_retry_shows_flaky_and_does_not_block(self) -> None:  # rule 6, T195
+        data = json.loads(needs(fast="success", tests="success", build="success"))
+        data["tests"]["outputs"]["flaky"] = "tests/a.py::test_x, tests/b.py::test_y"
+        code, text = self.run_ready(json.dumps(data))
+        self.assertEqual(code, 0, text)
+        self.assertIn("| tests | success (flaky: tests/a.py::test_x tests/b.py::test_y; open a fix task) |", text)
+        self.assertIn("::warning::tests passed only after retrying a test (flaky)", text)
+        self.assertNotIn("::error::", text)
+
+    def test_a_flaky_output_never_excuses_a_failed_job(self) -> None:
+        data = json.loads(needs(fast="success", tests="failure", build="success"))
+        data["tests"]["outputs"]["flaky"] = "tests/a.py::test_x"
+        code, text = self.run_ready(json.dumps(data))
+        self.assertEqual(code, 1)
+        self.assertIn("| tests | failure |", text)
+
+    def test_an_empty_or_odd_flaky_output_is_plain_success(self) -> None:
+        for odd in ("", "  ", None, 5):
+            data = json.loads(needs(fast="success", tests="success", build="success"))
+            data["tests"]["outputs"]["flaky"] = odd
+            code, text = self.run_ready(json.dumps(data))
+            self.assertEqual(code, 0, odd)
+            self.assertIn("| tests | success |", text)
+
+    def test_a_dependabot_pull_request_blocks_only_on_always_block(self) -> None:  # rule 7, T195
+        red = needs(fast="failure", tests="failure", build="success")
+        code, text = self.run_ready(red, PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]", ALWAYS_BLOCK="build tests")
+        self.assertEqual(code, 1)
+        self.assertIn("| fast | failure (warning, does not block) |", text)
+        self.assertIn("::error::not ready: tests did not pass", text)
+        code, text = self.run_ready(needs(fast="failure", tests="success", build="success"),
+                                    PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]", ALWAYS_BLOCK="build tests")
+        self.assertEqual(code, 0, text)
+
+    def test_a_dependabot_pull_request_without_always_block_keeps_every_job_blocking(self) -> None:  # fail closed
+        code, text = self.run_ready(needs(fast="failure", tests="failure", build="failure"),
+                                    PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]")
+        self.assertEqual(code, 1)
+        self.assertIn("| build | failure |", text)
+        self.assertNotIn("warning, does not block", text)
+
+    def test_a_persons_run_on_a_dependabot_pull_request_keeps_every_job_blocking(self) -> None:
+        for actor in ("karan", "", "github-actions[bot]"):
+            code, text = self.run_ready(needs(fast="failure", tests="success", build="success"),
+                                        PR_AUTHOR="dependabot[bot]", ACTOR=actor, ALWAYS_BLOCK="build tests")
+            self.assertEqual(code, 1, actor)
+            self.assertIn("| fast | failure |", text)
+
+    def test_always_block_changes_nothing_for_another_author(self) -> None:
+        for author in ("", "karan", "dependabot", "renovate[bot]"):
+            code, text = self.run_ready(needs(fast="failure", tests="success", build="success"),
+                                        PR_AUTHOR=author, ALWAYS_BLOCK="build tests")
+            self.assertEqual(code, 1, author)
+            self.assertIn("| fast | failure |", text)
+
+    def test_a_dependabot_skipped_job_still_needs_skippable_and_typos_fail(self) -> None:
+        code, text = self.run_ready(needs(fast="success", tests="success", build="skipped"),
+                                    PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]", ALWAYS_BLOCK="tests", SKIPPABLE="build")
+        self.assertEqual(code, 0, text)
+        all_green = needs(fast="success", tests="success", build="success")
+        for bad in ("tsets", "a|b"):
+            code, text = self.run_ready(all_green, PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]", ALWAYS_BLOCK=bad)
+            self.assertEqual(code, 1, bad)
+        code, text = self.run_ready(all_green, WARN="build", ALWAYS_BLOCK="build")
+        self.assertEqual(code, 1)
+        self.assertIn("both warn and always_block", text)
+
     def test_a_reproduce_command_cannot_break_the_table(self) -> None:
         code, text = self.run_ready(needs(fast="success", tests="failure", build="success"),
                                     REPRODUCE="tests: a | b `c`")
@@ -292,7 +359,7 @@ class ReadyWorkflow(unittest.TestCase):
         self.assertEqual(runs_on, "${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == "
                                   "'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}")
         inputs = self.DOC[True]["workflow_call"]["inputs"]
-        self.assertEqual(sorted(inputs), ["needs", "reproduce", "runner", "skip_draft", "skippable", "warn"])
+        self.assertEqual(sorted(inputs), ["always_block", "needs", "reproduce", "runner", "skip_draft", "skippable", "warn"])
         self.assertTrue(inputs["needs"]["required"])
 
     def test_skip_draft_skips_the_job_only_on_a_draft_and_defaults_off(self) -> None:  # DEV-SPEED-1
@@ -308,6 +375,9 @@ class ReadyWorkflow(unittest.TestCase):
         self.assertNotIn("${{", last["run"])
         self.assertEqual(last["env"]["NEEDS"], "${{ inputs.needs }}")
         self.assertEqual(last["env"]["WORKFLOW_REF"], "${{ github.workflow_ref }}")
+        self.assertEqual(last["env"]["ALWAYS_BLOCK"], "${{ inputs.always_block }}")
+        self.assertEqual(last["env"]["PR_AUTHOR"], "${{ github.event.pull_request.user.login }}")
+        self.assertEqual(last["env"]["ACTOR"], "${{ github.triggering_actor }}")
         self.assertIn("_shared/scripts/ready.py", last["run"])
         self.assertIn("pyyaml==6.0.3", last["run"])
         shared = steps[2]
