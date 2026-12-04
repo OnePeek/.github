@@ -22,10 +22,20 @@ to a literal (`format()`, `join()`, `abspath()`, `fileset()`, a `var.` or any ot
       --caller-workflow OWNER/REPO/.github/workflows/checks.yml@refs/pull/1/merge      # one suite per line
 Prints nothing and exits 0 when no suite is selected; exits 1 when the repository has no suite at all. Why it chose
 what it chose goes to stderr.
+
+`--shard K/N` (T210: the workflow's N test jobs run side by side, job K runs part K) splits the chosen suites' test
+files into N parts and prints part K, one line per suite: `<suite><TAB><file> <file>...` (files relative to the
+suite, for `terraform test -filter=`), or `<suite><TAB>` when the part holds every file of the suite. A file's weight
+is its seconds in `--times FILE` (JSON `{"<suite>/<file>": seconds}`, measured on CI; optional), else an estimate from
+its `run` blocks (an apply run, the default command, 1.5; a plan run 1; times SECONDS_PER_RUN). A suite costs INIT_SECONDS
+more in each part it is in (its init). Files go heaviest first to the part they leave lightest (ties: the lowest K),
+so every job computes the same split. The N parts together hold every chosen file exactly once. The times only
+balance the parts: a stale, missing or unreadable times file never changes which files run.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import posixpath
 import re
 import subprocess
@@ -46,6 +56,13 @@ READ_CALL = re.compile(r"\b(file|templatefile|fileexists|filebase64|filebase64sh
                        r"filesha256|filesha512|fileset)\s*\(\s*")
 BUILT = re.compile(r'[A-Za-z_]\w*\s*\(|"(?:[^"\\]|\\.)*?\$\{\s*[A-Za-z_]\w*\s*\(')  # a call as the path, or one inside the literal
 PY_IMPORT = re.compile(r"^\s*(?:from\s+([A-Za-z_][\w]*)|import\s+([A-Za-z_][\w]*))", re.M)
+
+
+INIT_SECONDS = 8.0  # a suite's `terraform init` in a part (CI 12-04, all 31 infra suites: 0 to 24 s, most under 13)
+SECONDS_PER_RUN = 0.92  # CI 12-04: 857 s over the run-block estimate of every infra test file
+RUN_BLOCK = re.compile(r'^\s*run\s+"', re.M)
+PLAN_RUN = re.compile(r'^\s*command\s*=\s*plan\b', re.M)
+SHARD = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 
 
 class Unknown(Exception):
@@ -274,6 +291,40 @@ class Graph:
         return out
 
 
+def test_files(root: Path, suite: str) -> list[str]:
+    """The suite's *.tftest.hcl files, relative to the suite folder."""
+    return sorted(posixpath.relpath(f, suite) for f in _files(root, "*.tftest.hcl") if suite_dir(f) == suite)
+
+
+def weight(text: str) -> float:
+    """A test file's weight in run units: an apply run (the default command) 1.5, a plan run 1; at least 1."""
+    runs, plans = len(RUN_BLOCK.findall(text)), len(PLAN_RUN.findall(text))
+    return max(1.0, plans + 1.5 * max(0, runs - plans))
+
+
+def shard(root: Path, suites: list[str], k: int, n: int, times: dict[str, float] | None = None) -> list[tuple[str, list[str]]]:
+    """Part k (1-based) of n of the suites' test files: [(suite, files)], files [] when the part holds the whole suite."""
+    times = times or {}
+    items = []
+    for s in suites:
+        for f in test_files(root, s):
+            key = posixpath.normpath(posixpath.join(s, f))
+            w = times.get(key)
+            if w is None:
+                w = SECONDS_PER_RUN * weight((root / s / f).read_text(encoding="utf-8"))
+            items.append((float(w), s, f))
+    items.sort(key=lambda i: (-i[0], i[1], i[2]))
+    load = [0.0] * n
+    parts: list[dict[str, list[str]]] = [{} for _ in range(n)]
+    for w, s, f in items:
+        cost = [load[i] + w + (0 if s in parts[i] else INIT_SECONDS) for i in range(n)]
+        best = min(range(n), key=lambda i: (cost[i], i))
+        load[best] = cost[best]
+        parts[best].setdefault(s, []).append(f)
+    whole = {s: test_files(root, s) for s in suites}
+    return [(s, [] if sorted(fs) == whole[s] else sorted(fs)) for s, fs in sorted(parts[k - 1].items())]
+
+
 def caller_path(workflow_ref: str) -> str:
     """OWNER/REPO/.github/workflows/x.yml@ref -> .github/workflows/x.yml; Unknown when it is not that shape."""
     m = re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(\.github/workflows/[^@]+)@.+", workflow_ref or "")
@@ -315,8 +366,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--diff-against", default="", help="git ref of the base branch, e.g. origin/dev")
     ap.add_argument("--caller-workflow", default="", help="github.workflow_ref of the calling workflow")
     ap.add_argument("--root", default=".")
+    ap.add_argument("--shard", default="", help="K/N: print part K of N of the chosen test files (T210)")
+    ap.add_argument("--times", default="", help='with --shard: JSON {"<suite>/<file>": seconds} that balances the parts')
     args = ap.parse_args(argv)
     root = Path(args.root)
+    part = None
+    if args.shard:
+        m = SHARD.fullmatch(args.shard)
+        if not m or int(m.group(1)) > int(m.group(2)):
+            ap.error(f"--shard must be K/N with 1 <= K <= N, not {args.shard!r}")
+        part = (int(m.group(1)), int(m.group(2)), read_times(root, args.times))
     suites = find_suites(root)
     if not suites:
         print("no *.tftest.hcl found: this check would test nothing", file=sys.stderr)
@@ -325,8 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         graph = Graph(root)
     except (Unknown, OSError, UnicodeDecodeError) as e:
         print(f"every suite runs: the Terraform folders cannot be read ({e})", file=sys.stderr)
-        print("\n".join(suites))
-        return 0
+        return emit(root, suites, part)
     changed: list[str] = []
     if args.event == "pull_request" and args.base_ref == "dev":
         try:
@@ -337,10 +395,38 @@ def main(argv: list[str] | None = None) -> int:
             changed = [line for line in out.splitlines() if line]
         except (OSError, ValueError, subprocess.CalledProcessError) as e:
             print(f"every suite runs: the changed files cannot be read ({e})", file=sys.stderr)
-            print("\n".join(suites))
-            return 0
-    for s in select(graph, changed, args.event, args.base_ref, args.caller_workflow):
-        print(s)
+            return emit(root, suites, part)
+    return emit(root, select(graph, changed, args.event, args.base_ref, args.caller_workflow), part)
+
+
+def read_times(root: Path, name: str) -> dict[str, float]:
+    """The measured seconds per test file; {} (estimates) when there is no file or it is not that shape."""
+    if not name:
+        return {}
+    try:
+        data = json.loads((root / name).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and all(isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+                                          and 0 <= v < 86400 for k, v in data.items()):
+            return {posixpath.normpath(k): float(v) for k, v in data.items()}
+        print(f"{name} is not {{\"<suite>/<file>\": seconds}}: the parts are balanced by estimates", file=sys.stderr)
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        print(f"{name} cannot be read ({e}): the parts are balanced by estimates", file=sys.stderr)
+    return {}
+
+
+def emit(root: Path, suites: list[str], part: tuple[int, int, dict[str, float]] | None) -> int:
+    """Print the chosen suites, or with a part only that part's lines."""
+    if part is None:
+        for s in suites:
+            print(s)
+        return 0
+    try:
+        lines = shard(root, suites, *part)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"the test files cannot be read to split them ({e})", file=sys.stderr)
+        return 1
+    for s, files in lines:
+        print(f"{s}\t{' '.join(files)}")
     return 0
 
 
