@@ -30,6 +30,17 @@ Rules (fail closed: anything not known good is a failure):
    result is shown but never fails the summary (layout, timing, workflow-shape, docs and Dependabot-only jobs). A
    warned job that did not pass reads `<result> (warning, does not block)` and prints a ::warning::. A WARN name that is
    not a needed job fails (rule 3's typo guard), and so does a name in both WARN and SKIPPABLE.
+6. FLAKY (T195): a needed job may set the output `flaky` (the caller's test runner retries a failed test once;
+   the names of tests that failed and then passed on that retry, space- or comma-separated). A job that passed with a
+   non-empty `flaky` reads `success (flaky: <names>; open a fix task)` and prints a ::warning::. It never blocks and
+   never excuses a job that did not pass.
+7. DEPENDABOT (T195): when PR_AUTHOR (who opened the pull request) and ACTOR (who triggered this run: a person's push
+   onto a Dependabot branch is that person's) are both `dependabot[bot]` and ALWAYS_BLOCK is not empty, every needed
+   job warns (rule 5) except those listed in
+   ALWAYS_BLOCK (build/boot, secret scan, sign-in and data tests) and those listed SKIPPABLE. An ALWAYS_BLOCK name that
+   is not a needed job, or one also listed WARN, fails (rule 3's typo guard). Any other author: ALWAYS_BLOCK changes
+   nothing, and an empty ALWAYS_BLOCK changes nothing for Dependabot either (fail closed: a caller that names no
+   blocking job keeps every job blocking).
 REPRODUCE lines `<job>: <command>` fill the third column; a job without one reads DEFAULT_REPRODUCE.
 Needs PyYAML (the workflow installs pyyaml==6.0.3 in a venv, as actions/pins does).
 """
@@ -51,6 +62,8 @@ ALWAYS = re.compile(r"\s*(?:always\(\)|\$\{\{\s*always\(\)\s*\}\})\s*")
 DEFAULT_REPRODUCE = "vanguard local-ci <worktree> --jobs <job>"
 DRAFT_READ = re.compile(r"github\.event\.pull_request\.draft\b")
 DRAFT_TYPES = ("opened", "reopened", "synchronize", "ready_for_review")  # rule 4
+DEPENDABOT = "dependabot[bot]"  # rule 7
+TEST_NAME = re.compile(r"[^\s,]{1,200}")
 
 
 class NotReady(Exception):
@@ -70,6 +83,18 @@ def parse_needs(text: str) -> dict[str, str]:
         if not JOB_ID.fullmatch(str(job)):
             raise NotReady(f"the needs context names {str(job)[:60]!r}, which is not a job id")
         out[job] = str(value.get("result", "")) if isinstance(value, dict) else ""
+    return out
+
+
+def parse_flaky(text: str) -> dict[str, list[str]]:
+    """job id -> names of tests that passed only on their retry, from each job's `flaky` output (rule 6)."""
+    data = json.loads(text)  # parse_needs has already accepted the same text
+    out = {}
+    for job, value in data.items():
+        outputs = value.get("outputs") if isinstance(value, dict) else None
+        raw = outputs.get("flaky") if isinstance(outputs, dict) else None
+        if isinstance(raw, str) and raw.strip():
+            out[str(job)] = TEST_NAME.findall(raw)[:20]
     return out
 
 
@@ -168,8 +193,10 @@ def cell(text: str) -> str:
     return re.sub(r"[\r\n|`]", " ", text)[:200]
 
 
-def verdict(needs: dict[str, str], skippable: set[str], warn: frozenset[str] = frozenset()) -> list[tuple[str, str, bool]]:
-    """(job, shown result, ok) per needed job, rules 3 and 5."""
+def verdict(needs: dict[str, str], skippable: set[str], warn: frozenset[str] = frozenset(),
+            flaky: dict[str, list[str]] | None = None) -> list[tuple[str, str, bool]]:
+    """(job, shown result, ok) per needed job, rules 3, 5 and 6."""
+    flaky = flaky or {}
     unknown = sorted(skippable - set(needs))
     if unknown:
         raise NotReady(f"skippable names {unknown}, which the ready job does not need")
@@ -185,6 +212,8 @@ def verdict(needs: dict[str, str], skippable: set[str], warn: frozenset[str] = f
         if job in warn and result != "success":
             shown = result if result in RESULTS else f"unknown result {cell(result)!r}"
             rows.append((job, f"{shown} (warning, does not block)", True))
+        elif result == "success" and flaky.get(job):
+            rows.append((job, f"success (flaky: {cell(' '.join(flaky[job]))}; open a fix task)", True))
         elif result == "success":
             rows.append((job, "success", True))
         elif result == "skipped" and job in skippable:
@@ -196,6 +225,23 @@ def verdict(needs: dict[str, str], skippable: set[str], warn: frozenset[str] = f
         else:
             rows.append((job, f"unknown result {cell(result)!r}", False))
     return rows
+
+
+def dependabot_warn(env: dict, needed: set[str], skippable: set[str], warn: frozenset[str]) -> frozenset[str]:
+    """Rule 7: on a Dependabot pull request every needed job warns but the ALWAYS_BLOCK ones (and SKIPPABLE ones)."""
+    block = frozenset(env.get("ALWAYS_BLOCK", "").split())
+    bad = [b for b in block if not JOB_ID.fullmatch(b)]
+    if bad:
+        raise NotReady(f"always_block holds {cell(bad[0])!r}, which is not a job id")
+    unknown = sorted(block - needed)
+    if unknown:
+        raise NotReady(f"always_block names {unknown}, which the ready job does not need")
+    both = sorted(block & warn)
+    if both:
+        raise NotReady(f"{both} listed in both warn and always_block: list a job in one of them")
+    if not block or env.get("PR_AUTHOR", "").strip() != DEPENDABOT or env.get("ACTOR", "").strip() != DEPENDABOT:
+        return warn
+    return frozenset(needed - block - skippable) | warn
 
 
 def run(env: dict, root: pathlib.Path) -> tuple[int, str]:
@@ -216,7 +262,8 @@ def run(env: dict, root: pathlib.Path) -> tuple[int, str]:
         bad = [w for w in warn if not JOB_ID.fullmatch(w)]
         if bad:
             raise NotReady(f"warn holds {cell(bad[0])!r}, which is not a job id")
-        rows = verdict(needs, skippable, warn)
+        warn = dependabot_warn(env, set(needs), skippable, warn)
+        rows = verdict(needs, skippable, warn, parse_flaky(env.get("NEEDS", "")))
     except NotReady as e:
         table = "| job | result | how to reproduce locally |\n|---|---|---|\n" \
                 f"| (ready) | failed: {cell(str(e))} | read the caller's workflow and ready.yml's header |"
@@ -228,7 +275,10 @@ def run(env: dict, root: pathlib.Path) -> tuple[int, str]:
         lines.append(f"| {job} | {shown} | {'`' + cmd + '`' if cmd else ''} |")
     failed = [job for job, _, ok in rows if not ok]
     warned = [job for job, shown, _ in rows if shown.endswith("(warning, does not block)")]
+    flaky = [job for job, shown, _ in rows if shown.startswith("success (flaky:")]
     text = "\n".join(lines)
+    if flaky:
+        text += f"\n::warning::{', '.join(flaky)} passed only after retrying a test (flaky); open a fix task."
     if warned:
         text += f"\n::warning::{', '.join(warned)} did not pass (warning only, does not block); see the table above."
     if failed:

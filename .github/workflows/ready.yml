@@ -24,9 +24,11 @@
 #       needs: ${{ toJSON(needs) }}
 #       skippable: build             # optional: jobs a path filter may skip (space-separated)
 #       warn: e2e-layout             # optional: jobs shown but never blocking (ready.py rule 5)
+#       always_block: build tests    # optional: on a Dependabot PR only these block, the rest warn (rule 7)
 #       skip_draft: true             # optional: no run on a draft pull request (see above)
 #       reproduce: |                 # optional: <job>: <command>, shown for a job that did not pass
 #         tests: uv run pytest
+#   A job may set output `flaky` (tests that passed on their one retry): shown as FLAKY, never blocking (rule 6).
 name: ready
 
 on:
@@ -50,6 +52,10 @@ on:
         default: ""
       warn:
         description: "Space-separated job ids that warn only: their result is shown but never fails the summary (founder decisions 747/748: only build/boot, security, sign-in/access, money and data block). ready.py rule 5."
+        type: string
+        default: ""
+      always_block:
+        description: "Space-separated job ids that still block on a Dependabot pull request (build/boot, secret scan, sign-in and data tests); every other job warns there (ready.py rule 7, T195). Empty (the default), another author, or a run a person triggered: nothing changes."
         type: string
         default: ""
       skip_draft:
@@ -110,6 +116,9 @@ jobs:
           NEEDS: ${{ inputs.needs }}
           SKIPPABLE: ${{ inputs.skippable }}
           WARN: ${{ inputs.warn }}
+          ALWAYS_BLOCK: ${{ inputs.always_block }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.triggering_actor }}
           SKIP_DRAFT: ${{ inputs.skip_draft }}
           REPRODUCE: ${{ inputs.reproduce }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
