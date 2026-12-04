@@ -251,18 +251,18 @@ def tasks(*items: tuple[str, str, str]) -> str:
 
 
 class Take(unittest.TestCase):
-    def test_a_free_scope_takes_release_json_then_its_own_key_with_conditional_writes_naming_this_run(self):
+    def test_a_free_scope_takes_only_its_own_key_with_a_conditional_write_naming_this_run(self):
+        # Contract step of the move off release.json (T211): an app's take set is its own scope's key, nothing else.
         out = run(TAKE)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         puts = [line for line in out.calls.splitlines() if "put-object" in line]
-        self.assertEqual([p.split("--key ")[1].split()[0] for p in puts], [LEGACY, BACKEND])
+        self.assertEqual([p.split("--key ")[1].split()[0] for p in puts], [BACKEND])
         self.assertTrue(all("--if-none-match *" in p for p in puts))
-        self.assertEqual(set(out.keys), {LEGACY, BACKEND})
+        self.assertEqual(set(out.keys), {BACKEND})
         rec = json.loads(out.keys[BACKEND])
         self.assertEqual({k: rec[k] for k in ("repo", "run_id", "run_attempt", "commit", "scope", "phase")},
                          {"repo": REPO, "run_id": RUN, "run_attempt": "1", "commit": "sha-" + "f" * 12, "scope": "backend", "phase": "locked"})
         self.assertRegex(rec["token"], r"^[0-9a-f]{32}$")
-        self.assertEqual(json.loads(out.keys[LEGACY]), rec)
         self.assertIn("token=" + rec["token"], out.output)
         self.assertIn("attempt=1", out.output)
 
@@ -299,18 +299,38 @@ class Take(unittest.TestCase):
         # Held by a live run of its own scope, so the step stops after exactly two tries by the counted own-scope limit
         # (LOCK_WAIT_SECONDS 1, one poll per wait), never by the wall-clock cap, which a loaded machine could reach
         # after the first try (pitfall 33).
+        # An app's take set is one key (T211), so the multi-key give-back is infra's: infra takes release.json and
+        # infra.json, finds backend.json held by a live backend run, and deletes both on its own writes' ETags.
+        out = run(ACTION, keys={BACKEND: record(REPO, "77", scope="backend")}, ACTION="take", LOCK_SCOPE="infra",
+                  GITHUB_REPOSITORY=INFRA, LOCK_WAIT_CAP_SECONDS="1")
+        self.assertIn("capped=true", out.output)
+        written = re.search(r'locks/release.json \{.*', out.puts).group(0)
+        self.assertIn(INFRA, written)
+        lines = out.calls.splitlines()
+        for key in (LEGACY, INFRA_KEY):
+            put = next(i for i, l in enumerate(lines) if "put-object" in l and key in l)
+            delete = next(i for i, l in enumerate(lines) if "delete-object" in l and key in l)
+            self.assertGreater(delete, put)
+            self.assertRegex(lines[delete], r'--if-match "[0-9a-f]{32}"')
+            self.assertNotIn(key, out.keys)
+
+    def test_an_app_that_finds_its_own_key_held_writes_nothing_before_it_waits(self):
         out = run(TAKE, keys={BACKEND: record(REPO, "77", scope="backend")}, LOCK_WAIT_SECONDS="1", LOCK_WAIT_CAP_SECONDS="60")
         self.assertEqual(out.returncode, 1)
-        written = re.search(r'locks/release.json \{.*', out.puts).group(0)
-        self.assertIn(REPO, written)
-        lines = out.calls.splitlines()
-        put = next(i for i, l in enumerate(lines) if "put-object" in l and LEGACY in l)
-        delete = next(i for i, l in enumerate(lines) if "delete-object" in l and LEGACY in l)
-        self.assertGreater(delete, put)
-        self.assertRegex(lines[delete], r'--if-match "[0-9a-f]{32}"')
-        self.assertNotIn(LEGACY, out.keys)
-        sleeps = [i for i, l in enumerate(lines) if "get-object" in l and "frozen" in l]
-        self.assertGreater(sleeps[1], delete)  # the next attempt starts only after the give-back
+        self.assertEqual(out.keys, {BACKEND: record(REPO, "77", scope="backend")})  # its conditional write lost; nothing held
+        self.assertNotIn("delete-object", out.calls)
+
+    def test_backend_and_web_never_share_a_key_so_they_release_in_parallel(self):
+        # T211: a live web release (its own key, and release.json from a caller still on the older pin) does not stop a
+        # backend take; infra still waits on both.
+        web = record("OnePeek/onepeek-web", "88", scope="web")
+        out = run(TAKE, keys={WEB: web, LEGACY: web})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(set(out.keys), {WEB, LEGACY, BACKEND})
+        self.assertEqual((out.keys[WEB], out.keys[LEGACY]), (web, web))
+        out = run(ACTION, keys={WEB: web}, ACTION="take", LOCK_SCOPE="infra", GITHUB_REPOSITORY=INFRA, LOCK_WAIT_CAP_SECONDS="1")
+        self.assertIn("capped=true", out.output)
+        self.assertEqual(out.keys, {WEB: web})
 
     def test_infra_takes_all_five_keys_in_the_fixed_order_one_token_one_run(self):
         out = run(ACTION, ACTION="take", LOCK_SCOPE="infra", GITHUB_REPOSITORY=INFRA)
@@ -396,13 +416,13 @@ class Take(unittest.TestCase):
         self.assertEqual(out.returncode, 1)
         self.assertEqual(out.keys, {BACKEND: held})
 
-    def test_a_legacy_release_json_record_with_no_scope_is_read_too(self):
-        # Written by a caller still on the older tag: no scope and no phase; it counts as locked, scope from its repo.
-        held = record("OnePeek/onepeek-web", "88")
-        out = run(TAKE, keys={LEGACY: held}, LOCK_WAIT_CAP_SECONDS="1")
+    def test_a_legacy_record_with_no_scope_is_read_too(self):
+        # Written by a caller still on an older tag: no scope and no phase; it counts as locked, scope from its repo.
+        held = record("OnePeek/onepeek-infra", "88")
+        out = run(TAKE, keys={BACKEND: held}, LOCK_WAIT_CAP_SECONDS="1")
         self.assertEqual(out.returncode, 1)
-        self.assertIn("::error::waiting for OnePeek/onepeek-web (web, run 88); re-run", out.stdout)
-        out = run(TAKE, keys={LEGACY: held}, gh="echo completed")
+        self.assertIn("::error::waiting for OnePeek/onepeek-infra (infra, run 88); re-run", out.stdout)
+        out = run(TAKE, keys={BACKEND: held}, gh="echo completed")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_a_holder_whose_state_cannot_be_read_counts_as_running(self):
@@ -431,24 +451,24 @@ class Take(unittest.TestCase):
         self.assertEqual(out.keys, {})
 
     def test_a_concurrent_write_conflict_is_read_again_not_fatal(self):
-        out = run(TAKE, keys={LEGACY: record()}, FAIL_PUT_OBJECT="ConditionalRequestConflict", LOCK_WAIT_CAP_SECONDS="1")
+        out = run(TAKE, keys={BACKEND: record()}, FAIL_PUT_OBJECT="ConditionalRequestConflict", LOCK_WAIT_CAP_SECONDS="1")
         self.assertEqual(out.returncode, 1)
         self.assertIn("waiting for", out.stdout)
         self.assertIn("get-object", out.calls)
 
     def test_another_run_taking_the_lock_during_a_takeover_is_respected(self):
         other = record("OnePeek/onepeek-web", "88")
-        out = run(TAKE, keys={LEGACY: record()}, gh='case "$*" in *runs/77*) echo completed;; *) echo in_progress;; esac', RACE_ON_DELETE=other,
+        out = run(TAKE, keys={BACKEND: record()}, gh='case "$*" in *runs/77*) echo completed;; *) echo in_progress;; esac', RACE_ON_DELETE=other,
                   LOCK_WAIT_CAP_SECONDS="1")
         self.assertEqual(out.returncode, 1)
-        self.assertEqual(out.keys[LEGACY], other)
+        self.assertEqual(out.keys[BACKEND], other)
         self.assertIn("waiting for OnePeek/onepeek-web (web, run 88); re-run", out.stdout)
 
     def test_a_failed_delete_means_no_deploy(self):
-        out = run(TAKE, keys={LEGACY: record()}, gh="echo completed", FAIL_DELETE_OBJECT="AccessDenied")
+        out = run(TAKE, keys={BACKEND: record()}, gh="echo completed", FAIL_DELETE_OBJECT="AccessDenied")
         self.assertEqual(out.returncode, 1)
         self.assertIn("could not be removed", out.stdout)
-        self.assertEqual(out.keys[LEGACY], record())
+        self.assertEqual(out.keys[BACKEND], record())
 
 
 OPENSSL = '#!/bin/bash\necho "openssl $*" >> "$FAKE_S3/calls"\ncat >/dev/null\nprintf sig\n'
@@ -526,42 +546,41 @@ class PhaseWrites(unittest.TestCase):
     """Only the holder writes its record, with If-Match on the ETag it read (playbook §5.4a "Keys")."""
 
     def test_a_phase_is_written_into_every_key_it_holds_with_if_match(self):
-        out = run(call('lock_write_phase rolling \'{"previous": {"api": "x"}}\''), keys={LEGACY: mine(), BACKEND: mine()}, LOCK_TOKEN=TOKEN)
+        out = run(call('lock_write_phase rolling \'{"previous": {"api": "x"}}\''), keys={BACKEND: mine()}, LOCK_TOKEN=TOKEN)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn('put-object --bucket onepeek-preprod-deploy --key locks/release.json --body lock-phase-mine.json --if-match "etag-release.json"', out.calls)
         self.assertIn('--key locks/backend.json --body lock-phase-mine.json --if-match "etag-backend.json"', out.calls)
-        for key in (LEGACY, BACKEND):
+        for key in (BACKEND,):
             rec = json.loads(out.keys[key])
             self.assertEqual((rec["phase"], rec["previous"], rec["token"]), ("rolling", {"api": "x"}, TOKEN))
 
     def test_locked_and_done_drop_what_there_was_to_undo(self):
-        out = run(call("lock_write_phase done"), keys={LEGACY: mine("rolling", previous={"a": "b"}), BACKEND: mine("migrating", migrate_task=TASK)}, LOCK_TOKEN=TOKEN)
+        out = run(call("lock_write_phase done"), keys={BACKEND: mine("migrating", migrate_task=TASK)}, LOCK_TOKEN=TOKEN)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertEqual({k: json.loads(v).get("previous") or json.loads(v).get("migrate_task") for k, v in out.keys.items()}, {LEGACY: None, BACKEND: None})
+        self.assertEqual({k: json.loads(v).get("previous") or json.loads(v).get("migrate_task") for k, v in out.keys.items()}, {BACKEND: None})
 
     def test_a_record_that_is_not_its_own_means_the_key_is_lost_and_the_run_stops(self):
         for held in (record(), mine(repair_run="9-1", repair_token="d" * 32)):
-            out = run(call("lock_write_phase rolling", "echo changed-something"), keys={LEGACY: held, BACKEND: held}, LOCK_TOKEN=TOKEN)
+            out = run(call("lock_write_phase rolling", "echo changed-something"), keys={BACKEND: held}, LOCK_TOKEN=TOKEN)
             self.assertEqual(out.returncode, 1)
             self.assertIn("lost the release lock", out.stdout)
             self.assertNotIn("changed-something", out.stdout)
             self.assertEqual(out.puts, "")
 
     def test_a_412_stops_the_run(self):
-        out = run(call("lock_write_phase rolling", "echo changed-something"), keys={LEGACY: mine(), BACKEND: mine()}, LOCK_TOKEN=TOKEN,
+        out = run(call("lock_write_phase rolling", "echo changed-something"), keys={BACKEND: mine()}, LOCK_TOKEN=TOKEN,
                   CHANGE_BEFORE_PUT=mine(repair_run="9-1"))
         self.assertEqual(out.returncode, 1)
         self.assertIn("lost the release lock", out.stdout)
         self.assertNotIn("changed-something", out.stdout)
 
     def test_a_409_is_retried_after_a_re_read_up_to_3_times(self):
-        out = run(call("lock_write_phase rolling"), keys={LEGACY: mine(), BACKEND: mine()}, LOCK_TOKEN=TOKEN, CONFLICT_PUTS="2")
+        out = run(call("lock_write_phase rolling"), keys={BACKEND: mine()}, LOCK_TOKEN=TOKEN, CONFLICT_PUTS="2")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertEqual(json.loads(out.keys[LEGACY])["phase"], "rolling")
-        self.assertGreaterEqual(out.calls.count("get-object --bucket onepeek-preprod-deploy --key locks/release.json"), 3)
-        out = run(call("lock_write_phase rolling"), keys={LEGACY: mine(), BACKEND: mine()}, LOCK_TOKEN=TOKEN, CONFLICT_PUTS="9")
+        self.assertEqual(json.loads(out.keys[BACKEND])["phase"], "rolling")
+        self.assertGreaterEqual(out.calls.count("get-object --bucket onepeek-preprod-deploy --key locks/backend.json"), 3)
+        out = run(call("lock_write_phase rolling"), keys={BACKEND: mine()}, LOCK_TOKEN=TOKEN, CONFLICT_PUTS="9")
         self.assertEqual(out.returncode, 1)
-        self.assertEqual(json.loads(out.keys[LEGACY])["phase"], "locked")
+        self.assertEqual(json.loads(out.keys[BACKEND])["phase"], "locked")
 
 
 PREV = {"api": "arn:aws:ecs:ap-south-1:111111111111:task-definition/onepeek-preprod-api:6",
@@ -572,7 +591,7 @@ class Finish(unittest.TestCase):
     """finish acts on the record's phase, never on cancelled() (playbook §5.4a "Rollback on cancel"; E2, E3, E10, E11)."""
 
     def finish(self, held: str, **extra):
-        return run(FINISH, keys={LEGACY: held, BACKEND: held}, **{"LOCK_TOKEN": TOKEN, **extra})
+        return run(FINISH, keys={BACKEND: held}, **{"LOCK_TOKEN": TOKEN, **extra})
 
     def test_locked_or_done_unlocks_every_key(self):
         for phase in ("locked", "done"):
@@ -586,7 +605,7 @@ class Finish(unittest.TestCase):
         out = self.finish(held, AWS_DESCRIBE_TASKS=tasks((TASK, MIGRATE_TD, "RUNNING")))
         self.assertEqual(out.returncode, 1)
         self.assertIn(f"The migrate task {TASK} has not stopped", out.stdout)
-        self.assertEqual(out.keys, {LEGACY: held, BACKEND: held})
+        self.assertEqual(out.keys, {BACKEND: held})
         self.assertNotIn("stop-task", out.calls)
 
     def test_migrating_with_the_task_stopped_reports_its_exit_code_and_unlocks(self):
@@ -612,7 +631,7 @@ class Finish(unittest.TestCase):
             out = self.finish(held, **fail)
             self.assertEqual(out.returncode, 1)
             self.assertIn("cancel-release.yml", out.stdout)
-            self.assertEqual(out.keys, {LEGACY: held, BACKEND: held})
+            self.assertEqual(out.keys, {BACKEND: held})
 
     def test_it_matches_run_id_and_run_attempt_when_the_token_output_is_lost(self):
         out = self.finish(mine("rolling", previous=PREV), LOCK_TOKEN="")
@@ -623,7 +642,7 @@ class Finish(unittest.TestCase):
         out = self.finish(held, LOCK_TOKEN="", GITHUB_RUN_ATTEMPT="2")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertNotIn("update-service", out.calls)
-        self.assertEqual(out.keys, {LEGACY: held, BACKEND: held})
+        self.assertEqual(out.keys, {BACKEND: held})
 
     def test_a_record_being_repaired_or_of_another_token_is_left_alone(self):
         for held in (mine("rolling", previous=PREV, repair_run="9-1", repair_token="d" * 32), record(REPO, RUN, scope="backend", phase="rolling", previous=PREV)):
@@ -631,7 +650,7 @@ class Finish(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             self.assertNotIn("update-service", out.calls)
             self.assertNotIn("delete-object", out.calls)
-            self.assertEqual(out.keys, {LEGACY: held, BACKEND: held})
+            self.assertEqual(out.keys, {BACKEND: held})
 
     def test_no_lock_is_fine_and_an_unreadable_one_fails_visibly(self):
         out = run(FINISH, LOCK_TOKEN=TOKEN)
@@ -993,7 +1012,7 @@ class OperateInfraEdge(unittest.TestCase):
     def test_with_no_infra_run_and_infra_json_free_it_takes(self):
         out = run(TAKE, gh=INFRA_RUNS % "echo", LOCK_INFRA_EDGE="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertEqual(set(out.keys), {LEGACY, BACKEND})
+        self.assertEqual(set(out.keys), {BACKEND})
 
 
 class Frozen(unittest.TestCase):
@@ -1102,7 +1121,7 @@ class FreezeAndThaw(unittest.TestCase):
         self.assertIn("::error::The preprod release lock is refused: preprod is frozen by founder", out.stdout)
         self.assertEqual(out.keys, {})
         self.assertNotIn("capped", out.output)
-        out = run(TAKE, GITHUB_REF="refs/heads/hotfix/x", FROZEN_AFTER_PUTS="2", FROZEN_BODY=frozen())
+        out = run(TAKE, GITHUB_REF="refs/heads/hotfix/x", FROZEN_AFTER_PUTS="1", FROZEN_BODY=frozen())  # an app has one key (T211)
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn("has not recorded infra_head yet", out.stdout)
         self.assertEqual(out.keys, {})
@@ -1377,12 +1396,12 @@ class InfraOwnScope(unittest.TestCase):
 class ConflictETag(unittest.TestCase):
     def test_a_409_after_which_the_etag_changed_means_the_key_is_lost(self):
         # §5.4a "Answers to a conditional write": retry only while the ETag is still the one read and the record its own.
-        out = run(call("lock_write_phase rolling", "echo changed-something"), keys={LEGACY: mine(), BACKEND: mine()}, LOCK_TOKEN=TOKEN,
+        out = run(call("lock_write_phase rolling", "echo changed-something"), keys={BACKEND: mine()}, LOCK_TOKEN=TOKEN,
                   CONFLICT_PUTS="1", CHANGE_ON_CONFLICT="1")
         self.assertEqual(out.returncode, 1)
         self.assertIn("changed during a conflicting write", out.stdout)
         self.assertNotIn("changed-something", out.stdout)
-        self.assertEqual(json.loads(out.keys[LEGACY])["phase"], "locked")
+        self.assertEqual(json.loads(out.keys[BACKEND])["phase"], "locked")
         self.assertEqual(out.puts, "")
 
 
@@ -1397,7 +1416,7 @@ class FirstDeploy(unittest.TestCase):
 
     def test_previous_records_first_deploy_for_a_service_with_no_revision(self):
         for missing in ("None", ""):
-            out = run(RECORD_PREVIOUS["run"], keys={LEGACY: mine(), BACKEND: mine()}, LOCK_TOKEN=TOKEN, DRY_RUN="false",
+            out = run(RECORD_PREVIOUS["run"], keys={BACKEND: mine()}, LOCK_TOKEN=TOKEN, DRY_RUN="false",
                       SERVICES='["api", "worker"]', SEQ_DESCRIBE_SERVICES=json.dumps([API_TD, missing]))
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             self.assertEqual(json.loads(out.keys[BACKEND])["previous"], {"api": API_TD, "worker": "first-deploy"}, missing)
@@ -1407,7 +1426,7 @@ class FirstDeploy(unittest.TestCase):
 
     def test_the_put_back_scales_a_first_deployed_service_to_0_and_unlocks(self):
         held = mine("rolling", previous={"api": API_TD, "worker": "first-deploy"})
-        out = run(FINISH, keys={LEGACY: held, BACKEND: held}, LOCK_TOKEN=TOKEN, GH_TOKEN="gh")
+        out = run(FINISH, keys={BACKEND: held}, LOCK_TOKEN=TOKEN, GH_TOKEN="gh")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn(f"aws ecs update-service --cluster onepeek-preprod --service api --task-definition {API_TD}", out.calls)
         self.assertIn("aws ecs update-service --cluster onepeek-preprod --service worker --desired-count 0", out.calls)
@@ -1416,10 +1435,10 @@ class FirstDeploy(unittest.TestCase):
 
     def test_a_previous_entry_that_is_neither_a_revision_nor_first_deploy_still_refuses_the_put_back(self):
         held = mine("rolling", previous={"api": "None"})
-        out = run(FINISH, keys={LEGACY: held, BACKEND: held}, LOCK_TOKEN=TOKEN)
+        out = run(FINISH, keys={BACKEND: held}, LOCK_TOKEN=TOKEN)
         self.assertEqual(out.returncode, 1)
         self.assertNotIn("update-service", out.calls)
-        self.assertEqual(out.keys, {LEGACY: held, BACKEND: held})
+        self.assertEqual(out.keys, {BACKEND: held})
 
     def test_verifys_rollback_scales_a_first_deployed_service_to_0(self):
         out = run(ROLLBACK["run"], PREVIOUS=json.dumps({"api": API_TD, "worker": "first-deploy"}), HAS_SANDBOX="")
@@ -1440,7 +1459,7 @@ class PutBackInactive(unittest.TestCase):
 
     def finish(self, **extra):
         held = mine("rolling", previous=PREV)
-        return held, run(FINISH, keys={LEGACY: held, BACKEND: held}, LOCK_TOKEN=TOKEN, GH_TOKEN="gh", **extra)
+        return held, run(FINISH, keys={BACKEND: held}, LOCK_TOKEN=TOKEN, GH_TOKEN="gh", **extra)
 
     def test_an_inactive_revision_is_registered_again_from_its_definition_and_the_service_moves_to_it(self):
         _, out = self.finish(TD_INACTIVE=self.API_INACTIVE)
@@ -1494,7 +1513,7 @@ class PutBackInactive(unittest.TestCase):
                 self.assertNotIn("update-service", out.calls, name)
                 self.assertIn("::error::api could not be put back", out.stdout, name)
                 self.assertIn("cancel-release.yml", out.stdout, name)
-                self.assertEqual(out.keys, {LEGACY: held, BACKEND: held}, name)
+                self.assertEqual(out.keys, {BACKEND: held}, name)
 
     def rollback(self, **extra):
         return run(ROLLBACK["run"], PREVIOUS=json.dumps(PREV), HAS_SANDBOX="", **extra)
@@ -1529,7 +1548,7 @@ class PutBackInactive(unittest.TestCase):
     def test_the_put_back_waits_for_each_revision_it_set_and_for_a_scaled_service_to_reach_0(self):
         # RV-110 findings 1 and 3: the poll is given the revision put back (or - for a first-deploy service scaled to 0).
         held = mine("rolling", previous={"api": API_TD, "worker": "first-deploy"})
-        out = run(FINISH, keys={LEGACY: held, BACKEND: held}, LOCK_TOKEN=TOKEN, GH_TOKEN="gh", ROLLOUT_STATE="FAILED")
+        out = run(FINISH, keys={BACKEND: held}, LOCK_TOKEN=TOKEN, GH_TOKEN="gh", ROLLOUT_STATE="FAILED")
         self.assertEqual(out.returncode, 1, out.stdout)   # api's put-back rollout FAILED
         self.assertIn("api was rolled back by ECS", out.stdout)
         out = run(ROLLBACK["run"], PREVIOUS=json.dumps({"api": API_TD, "worker": "first-deploy"}), HAS_SANDBOX="")
@@ -1582,7 +1601,7 @@ class ManualPath(unittest.TestCase):
 
     def test_a_failed_put_back_names_cancel_release_and_the_manual_path(self):
         held = mine("rolling", previous=PREV)
-        out = run(FINISH, keys={LEGACY: held, BACKEND: held}, LOCK_TOKEN=TOKEN, FAIL_UPDATE_SERVICE="ServiceNotFound")
+        out = run(FINISH, keys={BACKEND: held}, LOCK_TOKEN=TOKEN, FAIL_UPDATE_SERVICE="ServiceNotFound")
         self.assertEqual(out.returncode, 1)
         self.says_the_manual_path(out.stdout)
 
@@ -1604,7 +1623,7 @@ class OperateRolling(unittest.TestCase):
 
     def operate(self, action, **extra):
         stubs = TOOL_STUBS
-        return run(OPERATE_STEP, **extra, keys={LEGACY: mine(), BACKEND: mine()}, files={"services.yaml": SERVICES_FILE}, stubs=stubs,
+        return run(OPERATE_STEP, **extra, keys={BACKEND: mine()}, files={"services.yaml": SERVICES_FILE}, stubs=stubs,
                    ACTION=action, SERVICE="api", TARGET="sha-" + "2" * 12 if action == "rollback" else "", REASON="test", LOCK_TOKEN=TOKEN,
                    AWS_REGION="ap-south-1", DOMAIN_PREPROD="preprod.example", AWS_GET_CALLER_IDENTITY="111111111111",
                    AWS_DESCRIBE_SERVICES=API_TD, AWS_CP=TEMPLATE, AWS_DESCRIBE_IMAGES="sha256:" + "a" * 64,
@@ -1644,7 +1663,7 @@ class OperateRolling(unittest.TestCase):
         out = self.operate("rollback")
         self.assertEqual(out.returncode, 1)
         self.assertIn("update-service --cluster onepeek-preprod --service api --task-definition", out.calls)
-        self.assertEqual({k: json.loads(v)["phase"] for k, v in out.keys.items()}, {LEGACY: "locked", BACKEND: "locked"})
+        self.assertEqual({k: json.loads(v)["phase"] for k, v in out.keys.items()}, {BACKEND: "locked"})
         self.assertNotIn("previous", out.keys[BACKEND])
         self.assertEqual(out.puts, "")
         self.assertIn("::error::The rollback of api in preprod failed, and nothing is put back", out.stdout)
@@ -1657,7 +1676,7 @@ class OperateRolling(unittest.TestCase):
     def test_a_rollback_whose_final_phase_write_fails_is_not_reported_as_a_failed_rollback(self):
         quick = OPERATE_STEP.replace("SECONDS + 300", "SECONDS + 0")   # no alarm: the watch ends at once
         self.assertNotEqual(quick, OPERATE_STEP)
-        out = run(quick, keys={LEGACY: mine(), BACKEND: mine()}, files={"services.yaml": SERVICES_FILE},
+        out = run(quick, keys={BACKEND: mine()}, files={"services.yaml": SERVICES_FILE},
                   stubs=TOOL_STUBS, FAIL_PUT_OBJECT="AccessDenied",
                   ACTION="rollback", SERVICE="api", TARGET="sha-" + "2" * 12, REASON="test", LOCK_TOKEN=TOKEN,
                   AWS_REGION="ap-south-1", DOMAIN_PREPROD="preprod.example", AWS_GET_CALLER_IDENTITY="111111111111",

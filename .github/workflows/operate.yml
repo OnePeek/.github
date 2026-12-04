@@ -184,9 +184,10 @@ jobs:
           # --- release-lock begin (identical in release-ecs.yml, operate.yml and release-lock.yml; checked by scripts/check_service_list.py) ---
           # Release locks per scope (foundation-playbook §5.4, §5.4a): one key per scope in s3://onepeek-<env>-deploy/locks/
           # (infra.json, backend.json, web.json, mcp.json), taken with a conditional write (If-None-Match: *) and removed with a
-          # conditional delete on its ETag (If-Match). Expand step of the move off locks/release.json: every take set starts with
-          # release.json, and every reader reads it too. An app takes release.json and its own scope's key; infra takes
-          # release.json, then infra.json, backend.json, web.json and mcp.json in that fixed order. Every take is try-or-release:
+          # conditional delete on its ETag (If-Match). Contract step of the move off locks/release.json (T211): an app takes only
+          # its own scope's key, so backend, web and mcp releases run in parallel; infra still takes release.json (read by
+          # infra's release preflight), then infra.json, backend.json, web.json and mcp.json in that fixed order, so infra still
+          # blocks every app and every app blocks infra. Every take is try-or-release:
           # when one key is held by a live run, the keys taken so far are deleted (in reverse order, each on the ETag of its own
           # write) and the run waits holding nothing, so no run ever waits while it holds a key.
           # The record names the repo, run ID, run attempt, commit, start time, a random token, the scope and the phase (locked,
@@ -230,7 +231,7 @@ jobs:
           lock_keys() {  # the take set of LOCK_SCOPE, in take order
             case "${LOCK_SCOPE:-}" in
               infra) echo "${LOCK_LEGACY_KEY} locks/infra.json locks/backend.json locks/web.json locks/mcp.json" ;;
-              backend|web|mcp) echo "${LOCK_LEGACY_KEY} locks/${LOCK_SCOPE}.json" ;;
+              backend|web|mcp) echo "locks/${LOCK_SCOPE}.json" ;;
               *) echo "::error::No lock scope (LOCK_SCOPE='${LOCK_SCOPE:-}'): it must be infra, backend, web or mcp." >&2; return 1 ;;
             esac
           }
@@ -1080,9 +1081,10 @@ jobs:
           # --- release-lock begin (identical in release-ecs.yml, operate.yml and release-lock.yml; checked by scripts/check_service_list.py) ---
           # Release locks per scope (foundation-playbook §5.4, §5.4a): one key per scope in s3://onepeek-<env>-deploy/locks/
           # (infra.json, backend.json, web.json, mcp.json), taken with a conditional write (If-None-Match: *) and removed with a
-          # conditional delete on its ETag (If-Match). Expand step of the move off locks/release.json: every take set starts with
-          # release.json, and every reader reads it too. An app takes release.json and its own scope's key; infra takes
-          # release.json, then infra.json, backend.json, web.json and mcp.json in that fixed order. Every take is try-or-release:
+          # conditional delete on its ETag (If-Match). Contract step of the move off locks/release.json (T211): an app takes only
+          # its own scope's key, so backend, web and mcp releases run in parallel; infra still takes release.json (read by
+          # infra's release preflight), then infra.json, backend.json, web.json and mcp.json in that fixed order, so infra still
+          # blocks every app and every app blocks infra. Every take is try-or-release:
           # when one key is held by a live run, the keys taken so far are deleted (in reverse order, each on the ETag of its own
           # write) and the run waits holding nothing, so no run ever waits while it holds a key.
           # The record names the repo, run ID, run attempt, commit, start time, a random token, the scope and the phase (locked,
@@ -1126,7 +1128,7 @@ jobs:
           lock_keys() {  # the take set of LOCK_SCOPE, in take order
             case "${LOCK_SCOPE:-}" in
               infra) echo "${LOCK_LEGACY_KEY} locks/infra.json locks/backend.json locks/web.json locks/mcp.json" ;;
-              backend|web|mcp) echo "${LOCK_LEGACY_KEY} locks/${LOCK_SCOPE}.json" ;;
+              backend|web|mcp) echo "locks/${LOCK_SCOPE}.json" ;;
               *) echo "::error::No lock scope (LOCK_SCOPE='${LOCK_SCOPE:-}'): it must be infra, backend, web or mcp." >&2; return 1 ;;
             esac
           }
@@ -2152,9 +2154,10 @@ jobs:
           # --- release-lock begin (identical in release-ecs.yml, operate.yml and release-lock.yml; checked by scripts/check_service_list.py) ---
           # Release locks per scope (foundation-playbook §5.4, §5.4a): one key per scope in s3://onepeek-<env>-deploy/locks/
           # (infra.json, backend.json, web.json, mcp.json), taken with a conditional write (If-None-Match: *) and removed with a
-          # conditional delete on its ETag (If-Match). Expand step of the move off locks/release.json: every take set starts with
-          # release.json, and every reader reads it too. An app takes release.json and its own scope's key; infra takes
-          # release.json, then infra.json, backend.json, web.json and mcp.json in that fixed order. Every take is try-or-release:
+          # conditional delete on its ETag (If-Match). Contract step of the move off locks/release.json (T211): an app takes only
+          # its own scope's key, so backend, web and mcp releases run in parallel; infra still takes release.json (read by
+          # infra's release preflight), then infra.json, backend.json, web.json and mcp.json in that fixed order, so infra still
+          # blocks every app and every app blocks infra. Every take is try-or-release:
           # when one key is held by a live run, the keys taken so far are deleted (in reverse order, each on the ETag of its own
           # write) and the run waits holding nothing, so no run ever waits while it holds a key.
           # The record names the repo, run ID, run attempt, commit, start time, a random token, the scope and the phase (locked,
@@ -2198,7 +2201,7 @@ jobs:
           lock_keys() {  # the take set of LOCK_SCOPE, in take order
             case "${LOCK_SCOPE:-}" in
               infra) echo "${LOCK_LEGACY_KEY} locks/infra.json locks/backend.json locks/web.json locks/mcp.json" ;;
-              backend|web|mcp) echo "${LOCK_LEGACY_KEY} locks/${LOCK_SCOPE}.json" ;;
+              backend|web|mcp) echo "locks/${LOCK_SCOPE}.json" ;;
               *) echo "::error::No lock scope (LOCK_SCOPE='${LOCK_SCOPE:-}'): it must be infra, backend, web or mcp." >&2; return 1 ;;
             esac
           }

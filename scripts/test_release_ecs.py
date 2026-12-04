@@ -557,7 +557,7 @@ class Migrate(unittest.TestCase):
 
     def migrate(self, code: str = "0", held: str | None = None, **extra: str):
         held = held or L.mine()
-        return L.run(self.script, keys={L.LEGACY: held, L.BACKEND: held}, stubs={"cosign": "if [ -p /dev/stdin ]; then cat >/dev/null; fi"}, **{
+        return L.run(self.script, keys={L.BACKEND: held}, stubs={"cosign": "if [ -p /dev/stdin ]; then cat >/dev/null; fi"}, **{
             "LOCK_TOKEN": L.TOKEN, "IMAGE_REF": "r@" + DIGEST, "SIGNING_KEY": "k", "DRY_RUN": "false", "COMMIT": COMMIT, "VERSION": "",
             "AWS_CP": '{"family": "f", "containerDefinitions": [{"name": "migrate"}]}', "AWS_REGISTER_TASK_DEFINITION": "arn:td/migrate:1",
             "AWS_RUN_TASK": L.TASK, "AWS_DESCRIBE_TASKS": code, "AWS_GET_LOG_EVENTS": "the migration line", **extra})  # fmt: skip
@@ -568,12 +568,12 @@ class Migrate(unittest.TestCase):
         lines = out.calls.splitlines()
         run_task = next(i for i, l in enumerate(lines) if "ecs run-task" in l)
         self.assertIn("--started-by 5000-1", lines[run_task])
-        first_puts = [i for i, l in enumerate(lines) if "put-object" in l][:2]
+        first_puts = [i for i, l in enumerate(lines) if "put-object" in l][:1]  # one key per app (T211)
         self.assertTrue(first_puts and all(i < run_task for i in first_puts))
         phases = [(json.loads(p.split(" ", 1)[1])["phase"], json.loads(p.split(" ", 1)[1]).get("migrate_task")) for p in out.puts.splitlines()]
-        self.assertEqual(phases, [("migrating", None)] * 2 + [("migrating", L.TASK)] * 2 + [("locked", None)] * 2)
+        self.assertEqual(phases, [("migrating", None), ("migrating", L.TASK), ("locked", None)])
         wait = next(i for i, l in enumerate(lines) if "tasks-stopped" in l)
-        self.assertLess(wait, [i for i, l in enumerate(lines) if "put-object" in l][4])
+        self.assertLess(wait, [i for i, l in enumerate(lines) if "put-object" in l][2])
 
     def test_a_lost_key_starts_no_migrate_task(self):
         out = self.migrate(held=L.record(L.REPO, L.RUN, token="e" * 32, scope="backend"))
@@ -611,7 +611,7 @@ class Rolling(unittest.TestCase):
 
     def previous(self, held: str | None = None, **extra: str):
         held = held or L.mine()
-        return L.run(self.script, keys={L.LEGACY: held, L.BACKEND: held}, **{
+        return L.run(self.script, keys={L.BACKEND: held}, **{
             "LOCK_TOKEN": L.TOKEN, "SERVICES": '["api", "worker"]', "HAS_SANDBOX": "yes", "DRY_RUN": "false",
             "AWS_DESCRIBE_SERVICES": L.PREV["api"], "AWS_LIST_VERSIONS_BY_FUNCTION": "$LATEST 1 2 3", **extra})  # fmt: skip
 
@@ -644,7 +644,7 @@ class Rolling(unittest.TestCase):
         end = step("finish", "Record the end in the release lock")
         for watch, phase in (("success", "done"), ("failure", "locked")):
             held = L.mine("rolling", previous=L.PREV)
-            out = L.run(end, keys={L.LEGACY: held, L.BACKEND: held}, LOCK_TOKEN=L.TOKEN, WATCH=watch)
+            out = L.run(end, keys={L.BACKEND: held}, LOCK_TOKEN=L.TOKEN, WATCH=watch)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             rec = json.loads(out.keys[L.BACKEND])
             self.assertEqual(rec["phase"], phase)
