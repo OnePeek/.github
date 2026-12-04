@@ -23,6 +23,7 @@
 #       runner: ${{ vars.RUNNER || 'github' }}
 #       needs: ${{ toJSON(needs) }}
 #       skippable: build             # optional: jobs a path filter may skip (space-separated)
+#       warn: e2e-layout             # optional: jobs shown but never blocking (ready.py rule 5)
 #       skip_draft: true             # optional: no run on a draft pull request (see above)
 #       reproduce: |                 # optional: <job>: <command>, shown for a job that did not pass
 #         tests: uv run pytest
@@ -45,6 +46,10 @@ on:
         default: ""
       reproduce:
         description: "Lines `<job>: <command>`: how to reproduce a job locally, shown for a job that did not pass."
+        type: string
+        default: ""
+      warn:
+        description: "Space-separated job ids that warn only: their result is shown but never fails the summary (founder decisions 747/748: only build/boot, security, sign-in/access, money and data block). ready.py rule 5."
         type: string
         default: ""
       skip_draft:
@@ -104,6 +109,7 @@ jobs:
         env:
           NEEDS: ${{ inputs.needs }}
           SKIPPABLE: ${{ inputs.skippable }}
+          WARN: ${{ inputs.warn }}
           SKIP_DRAFT: ${{ inputs.skip_draft }}
           REPRODUCE: ${{ inputs.reproduce }}
           WORKFLOW_REF: ${{ github.workflow_ref }}

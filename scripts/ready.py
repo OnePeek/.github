@@ -26,6 +26,10 @@ Rules (fail closed: anything not known good is a failure):
    trigger on pull_request with `types` naming ready_for_review, opened, reopened and synchronize. A file it cannot
    read or parse fails. Without it a path that skipped on the draft would stay skipped, and a skipped row the merge tool
    lets pass (a when_run check) would merge with no CI run on the head.
+5. WARN (founder decisions 747/748, T170: only build/boot, security, sign-in/access, money and data block): job ids whose
+   result is shown but never fails the summary (layout, timing, workflow-shape, docs and Dependabot-only jobs). A
+   warned job that did not pass reads `<result> (warning, does not block)` and prints a ::warning::. A WARN name that is
+   not a needed job fails (rule 3's typo guard), and so does a name in both WARN and SKIPPABLE.
 REPRODUCE lines `<job>: <command>` fill the third column; a job without one reads DEFAULT_REPRODUCE.
 Needs PyYAML (the workflow installs pyyaml==6.0.3 in a venv, as actions/pins does).
 """
@@ -164,15 +168,24 @@ def cell(text: str) -> str:
     return re.sub(r"[\r\n|`]", " ", text)[:200]
 
 
-def verdict(needs: dict[str, str], skippable: set[str]) -> list[tuple[str, str, bool]]:
-    """(job, shown result, ok) per needed job, rule 3."""
+def verdict(needs: dict[str, str], skippable: set[str], warn: frozenset[str] = frozenset()) -> list[tuple[str, str, bool]]:
+    """(job, shown result, ok) per needed job, rules 3 and 5."""
     unknown = sorted(skippable - set(needs))
     if unknown:
         raise NotReady(f"skippable names {unknown}, which the ready job does not need")
+    unknown = sorted(warn - set(needs))
+    if unknown:
+        raise NotReady(f"warn names {unknown}, which the ready job does not need")
+    both = sorted(warn & skippable)
+    if both:
+        raise NotReady(f"{both} listed in both warn and skippable: list a job in one of them")
     rows = []
     for job in sorted(needs):
         result = needs[job]
-        if result == "success":
+        if job in warn and result != "success":
+            shown = result if result in RESULTS else f"unknown result {cell(result)!r}"
+            rows.append((job, f"{shown} (warning, does not block)", True))
+        elif result == "success":
             rows.append((job, "success", True))
         elif result == "skipped" and job in skippable:
             rows.append((job, "skipped by its own if (listed skippable)", True))
@@ -199,7 +212,11 @@ def run(env: dict, root: pathlib.Path) -> tuple[int, str]:
         bad = [s for s in skippable if not JOB_ID.fullmatch(s)]
         if bad:
             raise NotReady(f"skippable holds {cell(bad[0])!r}, which is not a job id")
-        rows = verdict(needs, skippable)
+        warn = frozenset(env.get("WARN", "").split())
+        bad = [w for w in warn if not JOB_ID.fullmatch(w)]
+        if bad:
+            raise NotReady(f"warn holds {cell(bad[0])!r}, which is not a job id")
+        rows = verdict(needs, skippable, warn)
     except NotReady as e:
         table = "| job | result | how to reproduce locally |\n|---|---|---|\n" \
                 f"| (ready) | failed: {cell(str(e))} | read the caller's workflow and ready.yml's header |"
@@ -210,7 +227,10 @@ def run(env: dict, root: pathlib.Path) -> tuple[int, str]:
         cmd = "" if ok else cell(how.get(job, DEFAULT_REPRODUCE.replace("<job>", job)))
         lines.append(f"| {job} | {shown} | {'`' + cmd + '`' if cmd else ''} |")
     failed = [job for job, _, ok in rows if not ok]
+    warned = [job for job, shown, _ in rows if shown.endswith("(warning, does not block)")]
     text = "\n".join(lines)
+    if warned:
+        text += f"\n::warning::{', '.join(warned)} did not pass (warning only, does not block); see the table above."
     if failed:
         text += f"\n::error::not ready: {', '.join(failed)} did not pass; see the table above."
     return (1 if failed else 0), text

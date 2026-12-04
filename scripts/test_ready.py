@@ -111,6 +111,30 @@ class Results(Case):
             self.assertEqual(code, 1, bad)
             self.assertIn("::error::", text)
 
+    def test_a_warned_job_that_failed_shows_but_does_not_block(self) -> None:  # rule 5, decisions 747/748
+        for result in ("failure", "cancelled", "skipped"):
+            code, text = self.run_ready(needs(fast="success", tests="success", build=result), WARN="build")
+            self.assertEqual(code, 0, text)
+            self.assertIn(f"| build | {result} (warning, does not block) |", text)
+            self.assertIn("::warning::build did not pass (warning only, does not block)", text)
+            self.assertNotIn("::error::", text)
+
+    def test_a_warned_job_does_not_excuse_a_blocking_one(self) -> None:
+        code, text = self.run_ready(needs(fast="success", tests="failure", build="failure"), WARN="build")
+        self.assertEqual(code, 1)
+        self.assertIn("::error::not ready: tests did not pass", text)
+        self.assertIn("| build | failure (warning, does not block) |", text)
+
+    def test_a_warn_name_not_needed_not_a_job_id_or_also_skippable_fails(self) -> None:
+        all_green = needs(fast="success", tests="success", build="success")
+        for bad in ("buidl", "build $(x)", "a|b"):
+            code, text = self.run_ready(all_green, WARN=bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn("::error::", text)
+        code, text = self.run_ready(all_green, WARN="build", SKIPPABLE="build")
+        self.assertEqual(code, 1)
+        self.assertIn("both warn and skippable", text)
+
     def test_a_reproduce_command_cannot_break_the_table(self) -> None:
         code, text = self.run_ready(needs(fast="success", tests="failure", build="success"),
                                     REPRODUCE="tests: a | b `c`")
@@ -268,7 +292,7 @@ class ReadyWorkflow(unittest.TestCase):
         self.assertEqual(runs_on, "${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == "
                                   "'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}")
         inputs = self.DOC[True]["workflow_call"]["inputs"]
-        self.assertEqual(sorted(inputs), ["needs", "reproduce", "runner", "skip_draft", "skippable"])
+        self.assertEqual(sorted(inputs), ["needs", "reproduce", "runner", "skip_draft", "skippable", "warn"])
         self.assertTrue(inputs["needs"]["required"])
 
     def test_skip_draft_skips_the_job_only_on_a_draft_and_defaults_off(self) -> None:  # DEV-SPEED-1
