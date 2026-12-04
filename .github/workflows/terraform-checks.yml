@@ -2,7 +2,7 @@
 # T210: the tests run in three jobs beside `checks` (tests-1, tests-2, tests-3), each one part of the suites a change
 # reaches (scripts/tf_test_selection.py --shard K/3), so the slowest part, not the sum, sets the time. Plain jobs, not a
 # matrix: Vanguard's local CI runs these three one after another and so tests every chosen suite once (it skips a step
-# whose env holds a matrix value). scripts/test_terraform_checks.py keeps the three jobs identical but for SHARD.
+# whose env holds a matrix value). scripts/test_tf_test_selection.py (Workflow) keeps the three jobs identical but for SHARD.
 name: terraform-checks
 
 on:
@@ -668,7 +668,7 @@ jobs:
             terraform -chdir="${d}" init -backend=false -input=false
             filters=()
             for f in ${files}; do filters+=("-filter=${f}"); done
-            terraform -chdir="${d}" test "${filters[@]}"
+            terraform -chdir="${d}" test ${filters[@]+"${filters[@]}"} # bash 3.2 (macOS, local CI) calls an empty array unbound
           done <<< "${part}"
 
       - name: Job usage (CPU, memory, disk and instance type, as a notice; S0 runner sizes)
@@ -775,7 +775,7 @@ jobs:
             terraform -chdir="${d}" init -backend=false -input=false
             filters=()
             for f in ${files}; do filters+=("-filter=${f}"); done
-            terraform -chdir="${d}" test "${filters[@]}"
+            terraform -chdir="${d}" test ${filters[@]+"${filters[@]}"} # bash 3.2 (macOS, local CI) calls an empty array unbound
           done <<< "${part}"
 
       - name: Job usage (CPU, memory, disk and instance type, as a notice; S0 runner sizes)
@@ -882,7 +882,7 @@ jobs:
             terraform -chdir="${d}" init -backend=false -input=false
             filters=()
             for f in ${files}; do filters+=("-filter=${f}"); done
-            terraform -chdir="${d}" test "${filters[@]}"
+            terraform -chdir="${d}" test ${filters[@]+"${filters[@]}"} # bash 3.2 (macOS, local CI) calls an empty array unbound
           done <<< "${part}"
 
       - name: Job usage (CPU, memory, disk and instance type, as a notice; S0 runner sizes)

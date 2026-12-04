@@ -234,6 +234,7 @@ class Workflow(unittest.TestCase):
         for arg in ('--caller-workflow "${CALLER}"', '--shard "${SHARD}"', '--times "${TIMES}"'):
             self.assertIn(arg, run)
         self.assertIn('-filter=${f}', run)
+        self.assertIn('${filters[@]+"${filters[@]}"}', run)  # bash 3.2: an empty array is unbound under set -u
         step = next(s for s in jobs["tests-1"]["steps"] if "tf_test_selection.py" in str(s.get("run")))
         self.assertEqual(step["env"]["CALLER"], "${{ github.workflow_ref }}")
 
