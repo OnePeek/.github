@@ -161,13 +161,27 @@ class Results(Case):
 
     def test_a_dependabot_pull_request_blocks_only_on_always_block(self) -> None:  # rule 7, T195
         red = needs(fast="failure", tests="failure", build="success")
-        code, text = self.run_ready(red, PR_AUTHOR="dependabot[bot]", ALWAYS_BLOCK="build tests")
+        code, text = self.run_ready(red, PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]", ALWAYS_BLOCK="build tests")
         self.assertEqual(code, 1)
         self.assertIn("| fast | failure (warning, does not block) |", text)
         self.assertIn("::error::not ready: tests did not pass", text)
         code, text = self.run_ready(needs(fast="failure", tests="success", build="success"),
-                                    PR_AUTHOR="dependabot[bot]", ALWAYS_BLOCK="build tests")
+                                    PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]", ALWAYS_BLOCK="build tests")
         self.assertEqual(code, 0, text)
+
+    def test_a_dependabot_pull_request_without_always_block_keeps_every_job_blocking(self) -> None:  # fail closed
+        code, text = self.run_ready(needs(fast="failure", tests="failure", build="failure"),
+                                    PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]")
+        self.assertEqual(code, 1)
+        self.assertIn("| build | failure |", text)
+        self.assertNotIn("warning, does not block", text)
+
+    def test_a_persons_run_on_a_dependabot_pull_request_keeps_every_job_blocking(self) -> None:
+        for actor in ("karan", "", "github-actions[bot]"):
+            code, text = self.run_ready(needs(fast="failure", tests="success", build="success"),
+                                        PR_AUTHOR="dependabot[bot]", ACTOR=actor, ALWAYS_BLOCK="build tests")
+            self.assertEqual(code, 1, actor)
+            self.assertIn("| fast | failure |", text)
 
     def test_always_block_changes_nothing_for_another_author(self) -> None:
         for author in ("", "karan", "dependabot", "renovate[bot]"):
@@ -178,11 +192,11 @@ class Results(Case):
 
     def test_a_dependabot_skipped_job_still_needs_skippable_and_typos_fail(self) -> None:
         code, text = self.run_ready(needs(fast="success", tests="success", build="skipped"),
-                                    PR_AUTHOR="dependabot[bot]", ALWAYS_BLOCK="tests", SKIPPABLE="build")
+                                    PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]", ALWAYS_BLOCK="tests", SKIPPABLE="build")
         self.assertEqual(code, 0, text)
         all_green = needs(fast="success", tests="success", build="success")
         for bad in ("tsets", "a|b"):
-            code, text = self.run_ready(all_green, PR_AUTHOR="dependabot[bot]", ALWAYS_BLOCK=bad)
+            code, text = self.run_ready(all_green, PR_AUTHOR="dependabot[bot]", ACTOR="dependabot[bot]", ALWAYS_BLOCK=bad)
             self.assertEqual(code, 1, bad)
         code, text = self.run_ready(all_green, WARN="build", ALWAYS_BLOCK="build")
         self.assertEqual(code, 1)
@@ -363,6 +377,7 @@ class ReadyWorkflow(unittest.TestCase):
         self.assertEqual(last["env"]["WORKFLOW_REF"], "${{ github.workflow_ref }}")
         self.assertEqual(last["env"]["ALWAYS_BLOCK"], "${{ inputs.always_block }}")
         self.assertEqual(last["env"]["PR_AUTHOR"], "${{ github.event.pull_request.user.login }}")
+        self.assertEqual(last["env"]["ACTOR"], "${{ github.triggering_actor }}")
         self.assertIn("_shared/scripts/ready.py", last["run"])
         self.assertIn("pyyaml==6.0.3", last["run"])
         shared = steps[2]

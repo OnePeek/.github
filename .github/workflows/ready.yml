@@ -55,7 +55,7 @@ on:
         type: string
         default: ""
       always_block:
-        description: "Space-separated job ids that still block on a Dependabot pull request (build/boot, secret scan, sign-in and data tests); every other job warns there (ready.py rule 7, T195). Ignored for any other author."
+        description: "Space-separated job ids that still block on a Dependabot pull request (build/boot, secret scan, sign-in and data tests); every other job warns there (ready.py rule 7, T195). Empty (the default), another author, or a run a person triggered: nothing changes."
         type: string
         default: ""
       skip_draft:
@@ -118,6 +118,7 @@ jobs:
           WARN: ${{ inputs.warn }}
           ALWAYS_BLOCK: ${{ inputs.always_block }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.triggering_actor }}
           SKIP_DRAFT: ${{ inputs.skip_draft }}
           REPRODUCE: ${{ inputs.reproduce }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
