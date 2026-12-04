@@ -282,6 +282,9 @@ class Main(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (0, ""), p.stderr)
 
 
+SHARED_RUN = "python3 -I _shared/scripts/job_usage.py"
+
+
 class Workflows(unittest.TestCase):
     """Every shared job that can run on our runners ends with the job-usage step, running this exact script."""
 
@@ -301,6 +304,12 @@ class Workflows(unittest.TestCase):
             seen.append((name, job_id))
             step = job["steps"][-1]
             where = f"{name} {job_id}"
+            if step.get("run") == SHARED_RUN:  # T210: a job that checks out this repo at its pin runs the script there
+                self.assertEqual(step.get("if"), STEP_IF[:-3] + " && steps.version.outcome == 'success' }}", where)
+                self.assertTrue(any(s.get("id") == "version" for s in job["steps"]), where)
+                self.assertIs(step.get("continue-on-error"), True, where)
+                self.assertEqual(step.get("timeout-minutes"), 1, where)
+                continue
             self.assertEqual(step.get("if"), STEP_IF, where)
             self.assertIs(step.get("continue-on-error"), True, where)
             self.assertEqual(step.get("timeout-minutes"), 1, where)
@@ -310,7 +319,8 @@ class Workflows(unittest.TestCase):
                                                "RUNNER_INPUT": "${{ inputs.runner }}"}, where)
             self.assertEqual(sum(1 for s in job["steps"] if s.get("run") == run), 1, where)
         # fast-checks.yml fast joined with decision 180; ready.yml ready (GH-1); depends-on.yml gone (A2b)
-        self.assertEqual(len(seen), 11, seen)
+        # T210: terraform-checks.yml tests-1..3
+        self.assertEqual(len(seen), 14, seen)
 
     def test_jobs_not_measured_have_no_step(self):
         for name, job_id, job in self.jobs():
