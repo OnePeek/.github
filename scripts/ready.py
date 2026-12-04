@@ -34,10 +34,13 @@ Rules (fail closed: anything not known good is a failure):
    the names of tests that failed and then passed on that retry, space- or comma-separated). A job that passed with a
    non-empty `flaky` reads `success (flaky: <names>; open a fix task)` and prints a ::warning::. It never blocks and
    never excuses a job that did not pass.
-7. DEPENDABOT (T195): when PR_AUTHOR is `dependabot[bot]`, every needed job warns (rule 5) except those listed in
+7. DEPENDABOT (T195): when PR_AUTHOR (who opened the pull request) and ACTOR (who triggered this run: a person's push
+   onto a Dependabot branch is that person's) are both `dependabot[bot]` and ALWAYS_BLOCK is not empty, every needed
+   job warns (rule 5) except those listed in
    ALWAYS_BLOCK (build/boot, secret scan, sign-in and data tests) and those listed SKIPPABLE. An ALWAYS_BLOCK name that
    is not a needed job, or one also listed WARN, fails (rule 3's typo guard). Any other author: ALWAYS_BLOCK changes
-   nothing.
+   nothing, and an empty ALWAYS_BLOCK changes nothing for Dependabot either (fail closed: a caller that names no
+   blocking job keeps every job blocking).
 REPRODUCE lines `<job>: <command>` fill the third column; a job without one reads DEFAULT_REPRODUCE.
 Needs PyYAML (the workflow installs pyyaml==6.0.3 in a venv, as actions/pins does).
 """
@@ -236,7 +239,7 @@ def dependabot_warn(env: dict, needed: set[str], skippable: set[str], warn: froz
     both = sorted(block & warn)
     if both:
         raise NotReady(f"{both} listed in both warn and always_block: list a job in one of them")
-    if env.get("PR_AUTHOR", "").strip() != DEPENDABOT:
+    if not block or env.get("PR_AUTHOR", "").strip() != DEPENDABOT or env.get("ACTOR", "").strip() != DEPENDABOT:
         return warn
     return frozenset(needed - block - skippable) | warn
 
