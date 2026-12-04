@@ -205,16 +205,107 @@ class Tokens(unittest.TestCase):
             t.resolve("a", t.HOLE + "/../b")
 
 
-class Embedded(unittest.TestCase):
-    def test_workflow_embeds_the_script_verbatim(self):
-        wf = (Path(__file__).parent.parent / ".github/workflows/terraform-checks.yml").read_text()
-        body = wf.split("<<'PY'\n", 1)[1].split("          PY\n", 1)[0]
-        self.assertEqual(textwrap.dedent(body), (Path(__file__).parent / "tf_test_selection.py").read_text())
+WORKFLOW = Path(__file__).parent.parent / ".github/workflows/terraform-checks.yml"
 
-    def test_workflow_passes_the_caller_workflow(self):
-        wf = (Path(__file__).parent.parent / ".github/workflows/terraform-checks.yml").read_text()
-        self.assertIn("CALLER: ${{ github.workflow_ref }}", wf)
-        self.assertIn('--caller-workflow "${CALLER}"', wf)
+
+class Workflow(unittest.TestCase):
+    """T210: three test jobs beside `checks`, identical but for SHARD, running this script from the caller's pin."""
+
+    def jobs(self):
+        import yaml
+        return yaml.safe_load(WORKFLOW.read_text())["jobs"]
+
+    def test_three_test_jobs_identical_but_for_the_shard(self):
+        jobs = self.jobs()
+        self.assertEqual(sorted(jobs), ["checks", "tests-1", "tests-2", "tests-3"])
+        for k in (1, 2, 3):
+            self.assertEqual(jobs[f"tests-{k}"]["env"], {"SHARD": f"{k}/3"})
+        strip = lambda j: {**j, "env": None}  # noqa: E731
+        self.assertEqual(strip(jobs["tests-1"]), strip(jobs["tests-2"]))
+        self.assertEqual(strip(jobs["tests-1"]), strip(jobs["tests-3"]))
+        self.assertNotIn("strategy", jobs["tests-1"])  # local CI skips a step whose env holds a matrix value
+        self.assertNotIn("matrix.", WORKFLOW.read_text())
+
+    def test_the_tests_run_only_in_the_test_jobs_from_the_pinned_script(self):
+        jobs = self.jobs()
+        self.assertNotIn("terraform -chdir=\"${d}\" test", str(jobs["checks"]))
+        run = next(s["run"] for s in jobs["tests-1"]["steps"] if "tf_test_selection.py" in str(s.get("run")))
+        self.assertIn("python3 -I _shared/scripts/tf_test_selection.py", run)
+        for arg in ('--caller-workflow "${CALLER}"', '--shard "${SHARD}"', '--times "${TIMES}"'):
+            self.assertIn(arg, run)
+        self.assertIn('-filter=${f}', run)
+        step = next(s for s in jobs["tests-1"]["steps"] if "tf_test_selection.py" in str(s.get("run")))
+        self.assertEqual(step["env"]["CALLER"], "${{ github.workflow_ref }}")
+
+
+def files_of(root: Path, suite: str, files: list[str]) -> list[str]:
+    return [f"{suite}/{f}" for f in (files or t.test_files(root, suite))]
+
+
+class Shard(unittest.TestCase):
+    TREE = {
+        **TREE,
+        "stacks/aws/tests/b.tftest.hcl": 'run "a" {}\nrun "b" {}\nrun "c" {\n  command = plan\n}\n',
+        "stacks/aws/tests/c.tftest.hcl": 'run "a" {}\n' * 9,
+        "stacks/aws/tests/d.tftest.hcl": 'run "a" {}\n' * 4,
+    }
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.root = Path(self.d.name)
+        build(self.root, self.TREE)
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def every(self, suites, n, times=None):
+        return [f for k in range(1, n + 1) for s, fs in t.shard(self.root, suites, k, n, times) for f in files_of(self.root, s, fs)]
+
+    def test_the_parts_hold_every_chosen_file_once(self):
+        suites = t.find_suites(self.root)
+        everything = sorted(f"{s}/{f}" for s in suites for f in t.test_files(self.root, s))
+        for n in (1, 2, 3, 5, 20):
+            got = self.every(suites, n)
+            self.assertEqual(sorted(got), everything, n)
+            self.assertEqual(len(got), len(set(got)), n)
+        self.assertEqual(sorted(self.every(STACK, 3)), sorted(f for f in everything if f.startswith(tuple(s + "/" for s in STACK))))
+        self.assertEqual(self.every([], 3), [])
+
+    def test_a_split_suite_lists_its_files_and_a_whole_suite_none(self):
+        parts = [dict(t.shard(self.root, ["stacks/aws"], k, 3)) for k in (1, 2, 3)]
+        self.assertTrue(all(p.get("stacks/aws") for p in parts), parts)  # 4 files over 3 parts: each part lists files
+        self.assertEqual(dict(t.shard(self.root, ["stacks/aws"], 1, 1)), {"stacks/aws": []})
+
+    def test_the_same_input_gives_the_same_split(self):
+        suites = t.find_suites(self.root)
+        self.assertEqual([t.shard(self.root, suites, k, 3) for k in (1, 2, 3)],
+                         [t.shard(self.root, sorted(suites), k, 3) for k in (1, 2, 3)])
+
+    def test_weights_and_measured_times_balance_the_parts(self):
+        self.assertEqual(t.weight('run "a" {}\nrun "b" {\n  command = plan\n}\n'), 2.5)
+        self.assertEqual(t.weight(""), 1.0)
+        # c (9 apply runs) is heaviest by estimate; a measured time makes a the heaviest instead.
+        self.assertEqual(t.shard(self.root, ["stacks/aws"], 1, 2), [("stacks/aws", ["tests/c.tftest.hcl"])])
+        times = {"stacks/aws/tests/a.tftest.hcl": 500}
+        self.assertEqual(t.shard(self.root, ["stacks/aws"], 1, 2, times), [("stacks/aws", ["tests/a.tftest.hcl"])])
+
+    def test_infra_shaped_parts_stay_balanced(self):
+        # A big root file (185 s) and many small module suites: no part above 45% of the total.
+        tree = {"roots/ci/main.tf": "", "roots/ci/tests/big.tftest.hcl": 'run "a" {}\n' * 41}
+        for i in range(12):
+            tree[f"modules/m{i}/main.tf"] = ""
+            tree[f"modules/m{i}/tests/a.tftest.hcl"] = 'run "a" {}\n' * (3 + i)
+        with tempfile.TemporaryDirectory() as d:
+            build(Path(d), tree)
+            suites = t.find_suites(Path(d))
+            loads = []
+            for k in (1, 2, 3):
+                load = 0.0
+                for s, fs in t.shard(Path(d), suites, k, 3):
+                    load += t.INIT_SECONDS + sum(t.SECONDS_PER_RUN * t.weight((Path(d) / f).read_text())
+                                                 for f in files_of(Path(d), s, fs))
+                loads.append(load)
+            self.assertLessEqual(max(loads), 0.45 * sum(loads), loads)
 
 
 class Cli(unittest.TestCase):
@@ -255,6 +346,28 @@ class Cli(unittest.TestCase):
                                            "--caller-workflow", CALLER, "--root", d)
             self.assertEqual((code, out), (0, ALL))
             self.assertIn("every suite runs", err)
+
+    def test_shard_prints_suite_tab_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            build(Path(d), Shard.TREE)
+            (Path(d) / "times.json").write_text('{"stacks/aws/tests/a.tftest.hcl": 500}')
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = t.main(["--event", "push", "--root", d, "--shard", "1/2", "--times", "times.json"])
+            self.assertEqual((code, out.getvalue()), (0, "stacks/aws\ttests/a.tftest.hcl\n"))
+            for bad in ("[1]", '{"a": "x"}', "nope"):
+                (Path(d) / "times.json").write_text(bad)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as e:
+                    self.assertEqual(t.main(["--event", "push", "--root", d, "--shard", "1/2", "--times", "times.json"]), 0)
+                self.assertIn("balanced by estimates", e.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as e:
+                self.assertEqual(t.main(["--event", "push", "--root", d, "--shard", "1/2", "--times", "missing.json"]), 0)
+
+    def test_a_bad_shard_is_a_usage_error(self):
+        for bad in ("0/3", "4/3", "x", "1/0", "1/3/3", "-1/3"):
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                t.main(["--event", "push", "--shard", bad])
+            self.assertEqual(e.exception.code, 2, bad)
 
     def test_no_suites_is_an_error(self):
         with tempfile.TemporaryDirectory() as d:
