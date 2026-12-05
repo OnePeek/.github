@@ -87,7 +87,10 @@ class T(unittest.TestCase):
         root = Path(__file__).parent.parent
         action = yaml.safe_load((root / "actions/no-prerelease-deps/action.yml").read_text())
         (only,) = action["runs"]["steps"]
-        self.assertEqual(only["run"], 'python3 -I "${GITHUB_ACTION_PATH}/../../scripts/check_no_prerelease_deps.py" .')
+        # T262: an optional `mode` input (a push to dev has no base branch to read) passes --mode only when set.
+        self.assertEqual(only["run"], 'python3 -I "${GITHUB_ACTION_PATH}/../../scripts/check_no_prerelease_deps.py" '
+                                      '${MODE:+--mode "$MODE"} .')
+        self.assertEqual(only["env"], {"MODE": "${{ inputs.mode }}"})
         for wf, job in (("no-prerelease-deps.yml", "no-prerelease-deps"), ("fast-checks.yml", "fast")):
             steps = yaml.safe_load((root / ".github/workflows" / wf).read_text())["jobs"][job]["steps"]
             self.assertIn("./_shared/actions/no-prerelease-deps", [s.get("uses") for s in steps], wf)
