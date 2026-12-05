@@ -8,9 +8,17 @@
 name: no-prerelease-deps
 description: No pull-request preview of an @onepeek/* package (decision 146); into release, no prerelease at all (T112); into dev, a warning for each prerelease the release will refuse (T262).
 
+inputs:
+  mode:
+    description: "dev or release; empty: release on a pull request into release, else dev. A push has no base branch, so a release-readiness run on dev passes release (T262)."
+    required: false
+    default: ""
+
 runs:
   using: composite
   steps:
     - name: No preview versions of @onepeek/* packages
       shell: bash
-      run: python3 -I "${GITHUB_ACTION_PATH}/../../scripts/check_no_prerelease_deps.py" .
+      env:
+        MODE: ${{ inputs.mode }}
+      run: python3 -I "${GITHUB_ACTION_PATH}/../../scripts/check_no_prerelease_deps.py" ${MODE:+--mode "$MODE"} .
