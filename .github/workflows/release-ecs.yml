@@ -97,6 +97,10 @@ on:
         description: The caller repo's smoke checks against https://<domain>, run in addition to the shared baseline readiness check (delivery-pipelines UC-DEL-001 row 7), without AWS credentials, with DOMAIN set. Absent = a visible warning.
         type: string
         default: smoke.sh
+      event-probe:
+        description: After the roll, run the backend's delivery probe (`app-run event-probe --wait 120`) once as a one-off of the worker service's live revision, launched from run/worker.json; a probe failure rolls the release back like a failed smoke (onepeek-infra aws-stack §12.7, T230). Only for the backend image, and only once the environment has event_probe_enabled (infra writes run/worker.json then).
+        type: boolean
+        default: false
       deploy-from-dev:
         description: Allow a release triggered from refs/heads/dev. Off until the launch switch-over makes dev preprod (foundation-playbook §5.4; until launch release is preprod).
         type: boolean
@@ -3772,10 +3776,10 @@ jobs:
     needs: [prepare, build-image, build-web, db-bootstrap, deploy]
     if: ${{ always() && needs.prepare.result != 'skipped' && inputs.environment != 'prod' }}
     runs-on: onepeek-arm64-od
-    # Above the sum of its step limits: the verify steps 10 + 5 + 10 + 8 + 2 + 25 = 60, the deployment record 10 and the
-    # unlock 40 (migrate wait 15, put-back 20), with 10 minutes for the short steps that have no limit of their own
-    # (RV-111 N1). A named TIMEOUT_EXCEPTIONS entry (playbook §5.4a).
-    timeout-minutes: 120
+    # Above the sum of its step limits: the verify steps 10 + 5 + 10 + 8 + 8 + 2 + 25 = 68 (the delivery probe 8, T230),
+    # the deployment record 10 and the unlock 40 (migrate wait 15, put-back 20), with 10 minutes for the short steps that
+    # have no limit of their own (RV-111 N1). A named TIMEOUT_EXCEPTIONS entry (playbook §5.4a).
+    timeout-minutes: 130
     permissions:
       contents: read
       id-token: write
@@ -3863,6 +3867,40 @@ jobs:
           # Without the deploy role's credentials or the means to request them again: black-box probes only.
           env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
             -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN bash "${SCRIPT}"
+      - name: One event reaches every listening module (the backend's delivery probe, infra aws-stack §12.7; T230)
+        id: probe
+        if: ${{ env.VERIFY_RUNS == 'true' && inputs.event-probe && inputs.image == 'backend' }}
+        timeout-minutes: 8   # the probe's own wait 120 s, about 4 min to place, pull and boot, and the polls
+        env:
+          WAIT: "120"
+        run: |
+          set -o pipefail
+          # The worker service's live revision, never the family's newest (an infra apply can register a newer skeleton
+          # revision; after a put-back the newest is code that is not live). This role runs the worker family only for
+          # this (oidc-roles §7) and has no ecs:StopTask: the probe ends itself after WAIT seconds.
+          td=$(aws ecs describe-services --cluster "${NAME}" --services worker --query "services[?status=='ACTIVE'].taskDefinition | [0]" --output text)
+          case "${td}" in
+            *":task-definition/${NAME}-worker:"*) ;;
+            *) echo "::error::no live worker service revision to run the probe with (${td})."; exit 1 ;;
+          esac
+          if ! launch=$(aws s3 cp "s3://${NAME}-deploy/run/worker.json" - 2>/dev/null); then
+            echo "::error::s3://${NAME}-deploy/run/worker.json is missing: turn event_probe_enabled on in infra first, or drop the event-probe input."; exit 1
+          fi
+          cps=$(printf '%s' "${launch}" | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)["capacityProviderStrategy"]))')
+          task=$(aws ecs run-task --cluster "${NAME}" --task-definition "${td}" --count 1 --capacity-provider-strategy "${cps}" \
+            --started-by "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-probe" \
+            --overrides "{\"containerOverrides\":[{\"name\":\"worker\",\"command\":[\"event-probe\",\"--wait\",\"${WAIT}\"]}]}" \
+            --query 'tasks[0].taskArn' --output text)
+          if [ -z "${task}" ] || [ "${task}" = "None" ]; then echo "::error::run-task started no probe task."; exit 1; fi
+          echo "probe task ${task} (${td})"
+          aws ecs wait tasks-stopped --cluster "${NAME}" --tasks "${task}"
+          code=$(aws ecs describe-tasks --cluster "${NAME}" --tasks "${task}" --query "tasks[0].containers[?name=='worker'].exitCode | [0]" --output text)
+          case "${code}" in
+            0) echo "Delivery probe: every listening module answered." >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo "::error::delivery probe: some listening module did not answer (the task's log in /onepeek/${ENVIRONMENT}/... names it)."; exit 1 ;;
+            2) echo "::error::delivery probe: the probe was not sent (the task's log says why)."; exit 1 ;;
+            *) echo "::error::delivery probe: the task stopped with exit code ${code}."; exit 1 ;;
+          esac
       - name: No deploy alarm of the rolled services fires after stable (ECS baked each one during its rollout)
         id: watch
         if: ${{ env.VERIFY_RUNS == 'true' }}
