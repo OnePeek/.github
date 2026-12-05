@@ -6,7 +6,7 @@
 # checked out the calling repo at the workspace root; the script is this action's own repository at the same commit,
 # so the check runs exactly at the version the caller pinned.
 name: no-prerelease-deps
-description: No pull-request preview of an @onepeek/* package (decision 146); into release, no prerelease at all (T112).
+description: No pull-request preview of an @onepeek/* package (decision 146); into release, no prerelease at all (T112); into dev, a warning for each prerelease the release will refuse (T262).
 
 runs:
   using: composite

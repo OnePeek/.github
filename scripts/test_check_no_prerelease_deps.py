@@ -133,5 +133,45 @@ class ReleaseMode(unittest.TestCase):
         self.assertEqual(run({"pnpm-lock.yaml": STABLE_LOCK}, "--mode", "prod"), 2)
 
 
+
+class HeadedForRelease(unittest.TestCase):
+    """T262: dev mode warns about each pin the release pull request will refuse, without failing."""
+
+    def capture(self, files, *args, env=None):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = run(files, *args, env=env)
+        return code, out.getvalue()
+
+    def test_a_next_pin_on_dev_passes_with_a_warning(self):
+        code, out = self.capture({"package.json": {"dependencies": {"@onepeek/ui": "1.0.0-next.20261101173547"}}})
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::", out)
+        self.assertIn("refused on the release pull request", out)
+
+    def test_a_stable_pin_on_dev_prints_nothing(self):
+        code, out = self.capture({"package.json": {"dependencies": {"@onepeek/ui": "^1.2.0"}}})
+        self.assertEqual((code, out), (0, ""))
+
+    def test_a_preview_on_dev_is_an_error_not_also_a_warning(self):
+        code, out = self.capture({"package.json": {"dependencies": {"@onepeek/ui": "0.0.0-pr12.abc1234"}}})
+        self.assertEqual(code, 1)
+        self.assertNotIn("::warning::", out)
+
+    def test_release_mode_prints_no_warning(self):
+        code, out = self.capture({"pnpm-lock.yaml": NEXT_LOCK}, "--mode", "release")
+        self.assertEqual(code, 1)
+        self.assertNotIn("::warning::", out)
+
+    def test_the_warning_reaches_the_job_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            summary = Path(d) / "summary.md"
+            code, _ = self.capture({"pnpm-lock.yaml": NEXT_LOCK}, env={"GITHUB_STEP_SUMMARY": str(summary)})
+            self.assertEqual(code, 0)
+            self.assertIn("Headed for release", summary.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
