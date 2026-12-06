@@ -404,6 +404,7 @@ class PlanPaths(unittest.TestCase):
     def test_the_paths_match_what_the_filter_matches(self):
         for path, relevant in (("main.tf", True), ("a/b.tfbackend", True), ("x.hcl", True), ("config/ci.yaml", True),
                                ("images/x", True), ("policy/approvers.yaml", True), ("scripts/check_plan_policy.py", True),
+                               ("scripts/check_spend_guard.py", True),
                                (".github/workflows/plan.yml", True), ("scripts/other.py", False), ("README.md", False),
                                (".github/workflows/release.yml", False), ("main.tf.md", False)):
             self.assertEqual(bool(ro.PLAN_RELEVANT.search(path)), relevant, path)
