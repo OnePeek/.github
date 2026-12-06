@@ -54,7 +54,7 @@ PLAN_RELEVANT_PATHS = (
     r"^config/",
     r"^images/",
     r"^policy/",
-    r"^scripts/(env_identity|node_images|check_no_release_reads|check_provisioners|check_plan_policy)\.py$",
+    r"^scripts/(env_identity|node_images|check_no_release_reads|check_provisioners|check_plan_policy|check_spend_guard)\.py$",
     r"^\.github/workflows/plan\.yml$",
 )
 PLAN_RELEVANT = re.compile("(" + "|".join(PLAN_RELEVANT_PATHS) + ")")

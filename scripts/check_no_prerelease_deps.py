@@ -2,7 +2,8 @@
 
 Two modes (onepeek-docs standards/branching-and-delivery.md §4 "Preview packages", T112):
 - dev (pull requests into dev, the default): only a pull-request preview (0.0.0-pr<N>.<sha>, dist-tag pr-<N>) fails;
-  `-next` and `-dev.` builds are allowed, because dev deploys only preprod.
+  `-next` and `-dev.` builds are allowed, because dev deploys only preprod. Each one the release mode would refuse is
+  printed as a warning, so it shows on the dev pull request before the release one goes red (T262).
 - release (pull requests into release, the promotion): any prerelease of @onepeek/* fails (a SemVer prerelease part,
   or a dist-tag other than `latest`): the producers are released first and dev pins their stable versions.
 The mode is `--mode dev|release`; without it, GITHUB_BASE_REF == release (a pull request into release) means release.
@@ -102,6 +103,18 @@ def main(argv: list[str], env=None) -> int:
         return 2
     release = mode == "release"
     root = Path(args[0] if args else ".")
+    found = scan(root, release)
+    for line in found:
+        if release:
+            print(f"::error::{line} is a prerelease of an @onepeek package, refused on a pull request into release; release the producer first and pin its stable version on dev.")
+        else:
+            print(f"::error::{line} is a pull-request preview of an @onepeek package; merge the producing pull request first and depend on its real version.")
+    if not release:
+        warn_headed_for_release(scan(root, True), set(found), env)
+    return 1 if found else 0
+
+
+def scan(root: Path, release: bool) -> list[str]:
     found: list[str] = []
     for p in sorted(root.rglob("*")):
         if SKIP_DIRS.intersection(p.parts) or not p.is_file():
@@ -110,12 +123,20 @@ def main(argv: list[str], env=None) -> int:
             found += check_package_json(p, release)
         elif p.name == "pnpm-workspace.yaml" or p.name in LOCKFILES:
             found += check_text(p, release)
-    for line in found:
-        if release:
-            print(f"::error::{line} is a prerelease of an @onepeek package, refused on a pull request into release; release the producer first and pin its stable version on dev.")
-        else:
-            print(f"::error::{line} is a pull-request preview of an @onepeek package; merge the producing pull request first and depend on its real version.")
-    return 1 if found else 0
+    return found
+
+
+def warn_headed_for_release(hits: list[str], errors: set[str], env) -> None:
+    """Dev mode (T262): a `-next` pin is allowed on dev, but the release pull request refuses it. Say so on the dev
+    pull request that brings it in (a warning, exit code unchanged), so the producer is released before the release
+    pull request is opened instead of after it goes red (release 3, onepeek-web #209)."""
+    ahead = [line for line in hits if line not in errors]
+    for line in ahead:
+        print(f"::warning::{line} is a prerelease of an @onepeek package: allowed on dev, refused on the release pull request; release the producer and pin its stable version before the release.")
+    summary = env.get("GITHUB_STEP_SUMMARY")
+    if ahead and summary:
+        with open(summary, "a", encoding="utf-8") as out:
+            out.write(f"**Headed for release:** {len(ahead)} prerelease @onepeek pin(s) the release pull request will refuse; release the producer first.\n")
 
 
 if __name__ == "__main__":
