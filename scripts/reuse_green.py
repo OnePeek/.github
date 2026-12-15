@@ -6,7 +6,7 @@ workflow file that already ran the gates on the same tree, and answers `reused=t
 
     TREE=<tree sha of this checkout> REPO=<owner/name> WORKFLOW_REF=<github.workflow_ref> GATES='tests,coverage' \
         SOURCE_EVENT=push SOURCE_BRANCH=dev EVENT_NAME=<github.event_name> SHA=<github.sha> \
-        PR_HEAD_SHA=<github.event.pull_request.head.sha> RUN_ID=<github.run_id> python3 reuse_green.py
+        PR_HEAD_SHA=<github.event.pull_request.head.sha> RUN_ID=<github.run_id> ARTIFACTS='' python3 reuse_green.py
 
 The source commit (whose run is reused):
 - SOURCE_EVENT `push` (a release pull request reusing the dev push run): PR_HEAD_SHA (the pull request's head, the dev
@@ -26,9 +26,13 @@ Rules (fail closed: anything not proven gives reused=false, and the caller runs 
    skipped gate job is not a pass). A job matches gate `g` when its name is `g`, starts with `g / ` (a job that calls a
    reusable workflow) or starts with `g (` (a matrix leg).
 4. The source tree (rule above) equals TREE.
+5. ARTIFACTS (optional, comma-separated artifact names, S11): each one is a live (not expired) artifact of the source
+   run, so the caller can join it instead of re-running what made it (backend unit coverage data at the merge to dev).
+   One missing or expired: false (the caller re-runs that tier). The caller downloads them with
+   actions/download-artifact `run-id: <output source_run_id>` and `github-token` (actions: read).
 A read that fails (gh error, missing or expired artifact, a malformed record) gives false with the reason. Bad inputs
-(the caller's mistake) fail the job (exit 1). It writes outputs `reused` and `source_run` (the run's URL, or empty) and
-one summary line either way. Standard library only; the `gh` CLI does the API calls (GH_TOKEN: actions: read,
+(the caller's mistake) fail the job (exit 1). It writes outputs `reused`, `source_run` (the run's URL, or empty) and
+`source_run_id` (its id when reused, else empty) and one summary line either way. Standard library only; the `gh` CLI does the API calls (GH_TOKEN: actions: read,
 contents: read, pull-requests: read).
 """
 from __future__ import annotations
@@ -46,6 +50,7 @@ REPO = re.compile(r"(?!\.+/)[A-Za-z0-9._-]+/(?!\.+$)[A-Za-z0-9._-]+", re.ASCII)
 BRANCH = re.compile(r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", re.ASCII)
 GATE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9 _./()-]{0,99}", re.ASCII)
 VERSION = re.compile(r"[A-Za-z0-9._-]{1,40}", re.ASCII)
+ARTIFACT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 RUN_ID = re.compile(r"[0-9]{1,20}", re.ASCII)
 WORKFLOW_REF = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/(\.github/workflows/[A-Za-z0-9._-]+\.ya?ml)@\S+", re.ASCII)
 EVENTS = ("pull_request", "push")
@@ -115,7 +120,11 @@ def parse_inputs(env: dict) -> dict:
     run_id = env.get("RUN_ID", "").strip()
     if run_id and not RUN_ID.fullmatch(run_id):
         raise BadInput(f"RUN_ID must be digits, got {run_id[:30]!r}")
-    return {"tree": tree, "repo": repo, "workflow": m.group(1), "gates": gates, "event": event, "branch": branch,
+    artifacts = [a.strip() for a in env.get("ARTIFACTS", "").split(",") if a.strip()]
+    bad = [a for a in artifacts if not ARTIFACT_NAME.fullmatch(a)]
+    if bad:
+        raise BadInput(f"artifacts holds {bad[0][:60]!r}, which is not an artifact name")
+    return {"artifacts": artifacts, "tree": tree, "repo": repo, "workflow": m.group(1), "gates": gates, "event": event, "branch": branch,
             "version": version, "sha": sha, "pr_head": pr_head, "run_id": int(run_id) if run_id else 0}
 
 
@@ -196,6 +205,16 @@ def recorded_tree(inp: dict, run: dict) -> tuple[str, str]:
     return parts[0], ""
 
 
+def artifacts_live(inp: dict, run: dict) -> str:
+    """Rule 5: '' when every named artifact is live in the source run, else the reason."""
+    for name in inp["artifacts"]:
+        data = api_json(f"repos/{inp['repo']}/actions/runs/{run['id']}/artifacts?name={name}&per_page=100")
+        arts = data.get("artifacts") if isinstance(data, dict) else None
+        if not [a for a in arts or [] if isinstance(a, dict) and a.get("name") == name and not a.get("expired")]:
+            return f"the source run has no artifact {name} (missing or expired)"
+    return ""
+
+
 def commit_tree(inp: dict, commit: str) -> tuple[str, str]:
     data = api_json(f"repos/{inp['repo']}/git/commits/{commit}")
     tree = (data.get("tree") or {}).get("sha", "") if isinstance(data, dict) else ""
@@ -221,6 +240,11 @@ def decide(inp: dict) -> tuple[bool, str, str]:
         return False, url, why
     if tree != inp["tree"]:
         return False, url, f"a different tree ({tree[:12]} tested, {inp['tree'][:12]} here)"
+    why = artifacts_live(inp, run)
+    if why:
+        return False, url, why
+    if inp["artifacts"]:
+        return True, url, f"same tree {tree[:12]}, gates {', '.join(inp['gates'])} green, artifacts {', '.join(inp['artifacts'])} passed on"
     return True, url, f"same tree {tree[:12]}, gates {', '.join(inp['gates'])} green"
 
 
@@ -242,7 +266,10 @@ def run(env: dict) -> tuple[int, bool, str, str]:
 def main() -> int:
     code, reused, url, line = run(dict(os.environ))
     print(line if code == 0 else f"::error::{line}")
-    for name, text in (("GITHUB_OUTPUT", f"reused={'true' if reused else 'false'}\nsource_run={url}\n"),
+    m = re.search(r"/actions/runs/([0-9]{1,20})$", url)
+    run_id = m.group(1) if reused and m else ""
+    outputs = f"reused={'true' if reused else 'false'}\nsource_run={url}\nsource_run_id={run_id}\n"
+    for name, text in (("GITHUB_OUTPUT", outputs),
                        ("GITHUB_STEP_SUMMARY", line + "\n")):
         target = os.environ.get(name, "")
         if target:

@@ -27,6 +27,9 @@
 #       source_event: push
 #       source_branch: dev
 #       gate_version: "1"       # optional: must equal the version the source run's ready job recorded
+#       artifacts: coverage-unit # optional (S11): source run artifacts that must be live; download them with
+#                               # actions/download-artifact `run-id: ${{ needs.reuse.outputs.source_run_id }}`,
+#                               # `github-token: ${{ github.token }}` (the job needs actions: read)
 #   tests:
 #     needs: reuse
 #     if: ${{ !cancelled() && needs.reuse.result != 'failure' && needs.reuse.outputs.reused != 'true' }}
@@ -61,6 +64,10 @@ on:
         description: "Optional gate set version: when set, a pull_request source's tested-tree record must carry it."
         type: string
         default: ""
+      artifacts:
+        description: "Optional comma-separated artifact names of the source run to pass on (T356 S11, e.g. backend unit coverage data): reused only when each is live there; the caller downloads them with actions/download-artifact run-id: <source_run_id>."
+        type: string
+        default: ""
     outputs:
       reused:
         description: "true when the source run proved the same tree green; false otherwise (run the full gates)."
@@ -68,6 +75,9 @@ on:
       source_run:
         description: "The URL of the source run that was considered, or empty."
         value: ${{ jobs.reuse.outputs.source_run }}
+      source_run_id:
+        description: "The reused source run's id (where the passed-on artifacts are), or empty when not reused."
+        value: ${{ jobs.reuse.outputs.source_run_id }}
 
 permissions:
   contents: read
@@ -83,6 +93,7 @@ jobs:
     outputs:
       reused: ${{ steps.reuse.outputs.reused || 'false' }}
       source_run: ${{ steps.reuse.outputs.source_run }}
+      source_run_id: ${{ steps.reuse.outputs.source_run_id }}
     steps:
       # The caller at the run's commit: its tree is the one compared, and its workflows hold the pin.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,6 +142,7 @@ jobs:
           SOURCE_EVENT: ${{ inputs.source_event }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           GATE_VERSION: ${{ inputs.gate_version }}
+          ARTIFACTS: ${{ inputs.artifacts }}
           SHA: ${{ github.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RUN_ID: ${{ github.run_id }}
