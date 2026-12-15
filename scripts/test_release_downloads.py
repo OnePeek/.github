@@ -24,7 +24,7 @@ ACTIONS = ROOT / "actions"
 TOOLS = [
     ("actions/gitleaks/action.yml", None, "Install gitleaks", "Cache the verified gitleaks", "gitleaks"),
     ("workflow-lint.yml", "lint", "Install actionlint", "Cache the verified actionlint", "actionlint"),
-    ("release-ecs.yml", "build-image", "Install syft", "Cache the verified syft", "syft"),
+    ("build-image.yml", "build", "Install syft", "Cache the verified syft", "syft"),  # the release build moved here (T356)
 ]
 
 
@@ -115,7 +115,8 @@ def run_install(workflow, job, install_prefix, tool, server, arch="X64", cached=
             name = f"syft_9.9.9_linux_amd64.tar.gz" if tool == "syft" else f"{tool}_9.9.9_{asset}.tar.gz"
             (cache_dir / name).write_bytes(cached)
         out = subprocess.run(["bash", "-e", "-c", text], cwd=work, env=env, capture_output=True, text=True, timeout=120)
-        return out, (work / tool).exists(), sorted(p.name for p in (temp / "release-tools" / tool).glob("*")) if (temp / "release-tools" / tool).exists() else []
+        # The binary lands in the work folder (./<tool>) or, in build-image.yml, in $RUNNER_TEMP (outside the checkout).
+        return out, (work / tool).exists() or (temp / tool).is_file(), sorted(p.name for p in (temp / "release-tools" / tool).glob("*")) if (temp / "release-tools" / tool).exists() else []
 
 
 server_archive = {t[4]: make_archive(t[4]) for t in TOOLS}
@@ -252,11 +253,12 @@ class InstallStepsRunForReal(unittest.TestCase):
             self.assertEqual(self.server.hits, 0, row[0])
 
     def test_a_binary_already_on_the_path_is_not_used_instead_of_the_verified_archive(self):
-        # The pin is of the archive, so an installed binary cannot be checked against it: the step always uses ./<tool>.
+        # The pin is of the archive, so an installed binary cannot be checked against it: the step always uses ./<tool> (or $RUNNER_TEMP/<tool>).
         for workflow, job, prefix, _, tool in TOOLS:
             run = steps_of(workflow, job)[index_of(steps_of(workflow, job), prefix)]["run"]
             self.assertNotIn("command -v", run, workflow)
-            self.assertIn(f'tar -xzf "${{archive}}" {tool}', run, workflow)
+            self.assertTrue(f'tar -xzf "${{archive}}" {tool}' in run or f'tar -xzf "${{archive}}" -C "${{RUNNER_TEMP}}" {tool}' in run,
+                            workflow)
 
 
 if __name__ == "__main__":
