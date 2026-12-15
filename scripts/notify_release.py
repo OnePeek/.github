@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """One Slack message per release, at its end, to #deploys (founder decision 2026-11-15; W1-SLACK-GH rulings 1-4).
 
-The one shared notifier: release-ecs.yml's `notify` job and release-notify.yml (the infra release's last job) run this
+The one shared notifier: release-ecs.yml's finish job (its notify steps) and release-notify.yml (the infra release's last job) run this
 exact file, checked out from OnePeek/.github at the workflow's own commit. It posts one plain-text message:
 
     [<repo>] <version> -> <env>: <RESULT>
     commit <sha7> | <duration> | <readiness path>: <outcome>   (the readiness fact is left out when its step was skipped; RV-113)
     rolled out; after the bake ...: it posts to <channel> (SUCCESS of release-ecs.yml only, WATCH set; REL-FAST, RV-112)
-    version tag v<version> not created: <reason>         (release-ecs.yml's tag job failed, was cancelled or left a note; RV-115)
+    version tag v<version> not created: <reason>         (release-ecs.yml's tag step failed, was cancelled or left a note; RV-115)
     failed step: <job> / <step>                          (FAILED and ROLLED BACK only, when the jobs API says)
     <run> | <PR #n> | <commit>                           (Slack links)
 
 RESULT is ROLLED BACK (ROLLBACK=success), else CANCELLED (a needed job was cancelled), else FAILED (a needed job failed,
-or WATCH is set and is not success), else SUCCESS; the tag job's result (TAG) never counts. Nothing is posted at the start of a release (the channel stays quiet).
+or WATCH is set and is not success), else SUCCESS; the tag's result (TAG: the tag step's outcome in release-ecs.yml since T356 S7) never counts. Nothing is posted at the start of a release (the channel stays quiet).
 
 It never fails or slows a release: an unset SLACK_WEBHOOK is one ::warning:: and no post (F680: visible); a Slack error or timeout
 (curl --max-time 10, one retry) or any error of this script is one ::warning::; the exit status is always 0. The webhook
@@ -20,9 +20,9 @@ URL is never printed or put on a command line: curl reads it from its standard i
 curl is scrubbed of it before it is shown.
 
 Environment: SLACK_WEBHOOK, ENVIRONMENT, VERSION, RESULTS (a JSON list of the needed jobs' results, the workflow's
-`toJSON(needs.*.result)`), ROLLBACK, WATCH (optional), STATUS and STATUS_PATH (optional), STARTED (epoch seconds,
+`toJSON(needs.*.result)`; in release-ecs.yml's finish job, plus that job's status before its tag step), ROLLBACK, WATCH (optional), STATUS and STATUS_PATH (optional), STARTED (epoch seconds,
 optional), HEAD_MESSAGE (optional), ALERTS_CHANNEL (optional: the Slack channel the environment's deploy alarms post to,
-the caller's input; unset, the line says "the alerts channel"), TAG and TAG_NOTE (optional: the tag job's result and
+the caller's input; unset, the line says "the alerts channel"), TAG and TAG_NOTE (optional: the tag step's outcome and
 note), GH_TOKEN (optional, for the failed step and a missing start), and the runner's
 GITHUB_SERVER_URL, GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_SHA.
 Standard library only.
@@ -102,13 +102,27 @@ def api_jobs(env: dict) -> list:
         return []
 
 
+TAG_STEP = "Tag the released commit"
+
+
 def failed_step(jobs: list) -> str:
+    """The first failed job and step of this attempt, never the version tag (job or step).
+
+    T356 S7: the notice is a step of release-ecs.yml's finish job, so that job is still in progress (no conclusion yet)
+    when this runs: its failed steps count as well. The version tag runs after the release and never decides the
+    notice (RV-115 r2), whether it is the old tag job or the finish job's tag step.
+    """
     for job in jobs:
-        # RV-115 r2: the tag job runs after the release and never decides the notice, so it is never the failed step.
-        if isinstance(job, dict) and job.get("conclusion") == "failure" and str(job.get("name", "")).split(" / ")[-1] != "tag":
-            for step in job.get("steps") or []:
-                if isinstance(step, dict) and step.get("conclusion") == "failure":
-                    return "%s / %s" % (job.get("name", "?"), step.get("name", "?"))
+        if not isinstance(job, dict) or str(job.get("name", "")).split(" / ")[-1] == "tag":
+            continue
+        running = job.get("conclusion") is None and job.get("status") == "in_progress"
+        if job.get("conclusion") != "failure" and not running:
+            continue
+        for step in job.get("steps") or []:
+            if (isinstance(step, dict) and step.get("conclusion") == "failure"
+                    and not str(step.get("name", "")).startswith(TAG_STEP)):
+                return "%s / %s" % (job.get("name", "?"), step.get("name", "?"))
+        if not running:
             return str(job.get("name", "?"))
     return ""
 

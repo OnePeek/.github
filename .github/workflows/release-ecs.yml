@@ -7,14 +7,17 @@
 # this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml), db-bootstrap (backend only;
 # a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, assets, the
 # rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
-# check; then, always, the deployment record and the unlock; one job since REL-FAST-2), the API client and the notice.
+# check; then, always, the deployment record and the unlock; one job since REL-FAST-2; after it, in the same job since
+# T356 S7, the API client and the version tag after a clean release, and the notice).
 # Nobody deploys from a laptop.
 # Every preprod artefact is keyed on the commit, sha-<12> (foundation-playbook §5.2, decision 159): the image tag, the
-# web-assets folder, the SSM release record and the task-definition tags. The version (the next version after the latest
+# web-assets folder, the SSM release record and the task-definition tags. T356 S7 (decision 1498): the image's release
+# tag, the web-assets folder and the SSM record name the commit the image was built from (the dev commit of a found
+# tree image); the task-definition `commit` tag, which the order check reads, is always the release commit. The version (the next version after the latest
 # v* tag reachable from the commit, by release-tag.yml's rule; v0.1.0 when none; REL-AUTOTAG, founder 2026-11-18) is
 # image metadata, the stable API client version and the notices; after a successful release (clean rollout, smoke and
-# alarm check) the tag job tags the released commit v<version> in the caller repo (contents: write), never after a failed
-# or rolled-back run. Until launch the release is the promotion, so the backend's api-client job publishes
+# alarm check) the finish job's tag step tags the released commit v<version> in the caller repo (contents: write), never after a failed
+# or rolled-back run. Until launch the release is the promotion, so the backend's finish job publishes
 # @onepeek/api-client@<version> under latest (T112); the GitHub release stays with promote.yml (UC-DEL-003).
 #
 # Provisional (delivery-pipelines §16 "Decided before building"): ARM64 images are built with QEMU on GitHub's
@@ -1091,17 +1094,14 @@ jobs:
             if ! full=$(git rev-parse --verify --quiet "${running#sha-}^{commit}"); then
               echo "::error::${svc} runs ${running}, which is not in this repository's history; the order cannot be checked, so nothing is deployed."; exit 1
             fi
-            # T356 S7: a promoted image carries the dev commit it was built from, not the release commit, so the rule is
-            # "what runs is contained in this commit": when it is not an ancestor of this commit (a newer release, or the
-            # dev commit of one), this older release is a skip. The release commit's own tag still compares as before.
             rc=0
-            git merge-base --is-ancestor "${full}" "${GITHUB_SHA}" || rc=$?
+            git merge-base --is-ancestor "${GITHUB_SHA}" "${full}" || rc=$?
             case "${rc}" in
-              1) skip=true
-                 echo "::notice::${svc} already runs ${running}, which this commit (${mine}) does not contain (newer): this release is a skip and changes nothing."
-                 echo "Skipped: ${svc} already runs ${running}, which ${mine} does not contain (newer)." >> "$GITHUB_STEP_SUMMARY"
+              0) skip=true
+                 echo "::notice::${svc} already runs ${running}, which includes this commit (${mine}): this release is a skip and changes nothing."
+                 echo "Skipped: ${svc} already runs ${running}, which includes ${mine}." >> "$GITHUB_STEP_SUMMARY"
                  break ;;
-              0) ;;
+              1) ;;
               *) echo "::error::git merge-base failed (${rc}); the order cannot be checked, so nothing is deployed."; exit 1 ;;
             esac
           done
@@ -1271,7 +1271,11 @@ jobs:
       IMAGE_REF: ${{ needs.prepare.outputs.image-ref || needs.build.outputs.image-ref }}
       REGISTRY: ${{ needs.prepare.outputs.registry }}
       DIGESTS: ${{ format('{{"{0}":"{1}"}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest) }}
-      COMMIT: ${{ needs.prepare.outputs.image-commit }}
+      # COMMIT is the RELEASE commit: it tags every task definition, and the order check of the next release reads that
+      # tag (playbook §5.4; decision 1498). IMAGE_COMMIT is only the image's label (the dev commit it was built from):
+      # its release tag in ECR and the web assets folder its baked RELEASE names; it never feeds the order check.
+      COMMIT: ${{ needs.prepare.outputs.commit }}
+      IMAGE_COMMIT: ${{ needs.prepare.outputs.image-commit }}
     outputs:
       previous: ${{ steps.previous.outputs.previous }}
       services: ${{ steps.index.outputs.services }}
@@ -1325,8 +1329,8 @@ jobs:
             --tree "${tree}" --digest "${DIGEST}" --environment "${ENVIRONMENT}"
           tagged=$(sed -n 's/^tagged=//p' "$GITHUB_OUTPUT" | tail -n 1)
           commit=$(sed -n 's/^commit=//p' "$GITHUB_OUTPUT" | tail -n 1)
-          if [ "${commit}" != "${COMMIT}" ]; then
-            echo "::error::The image was built from ${commit}, prepare named ${COMMIT}: nothing is deployed."; exit 1
+          if [ "${commit}" != "${IMAGE_COMMIT}" ]; then
+            echo "::error::The image was built from ${commit}, prepare named ${IMAGE_COMMIT}: nothing is deployed."; exit 1
           fi
           path=$([ "${FOUND}" = "true" ] && echo "found tree-${tree}, no build" || echo "built by build-image.yml")
           echo "Promoted ${IMAGE}@${DIGEST} as ${commit} (${tagged}; ${path})." >> "$GITHUB_STEP_SUMMARY"
@@ -2280,11 +2284,11 @@ jobs:
           docker cp "${id}:/app/dist/assets" ./assets-out
           docker rm "${id}" >/dev/null
           if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: $(find assets-out -type f | wc -l) asset files extracted; nothing uploaded."; exit 0; fi
-          if [ -n "$(aws s3api list-objects-v2 --bucket "${bucket}" --prefix "${COMMIT}/" --max-keys 1 --query 'Contents[0].Key' --output text | grep -v '^None$' || true)" ]; then
-            echo "web-assets/${COMMIT}/ already exists; assets are never overwritten (a re-run is a no-op)."
+          if [ -n "$(aws s3api list-objects-v2 --bucket "${bucket}" --prefix "${IMAGE_COMMIT}/" --max-keys 1 --query 'Contents[0].Key' --output text | grep -v '^None$' || true)" ]; then
+            echo "web-assets/${IMAGE_COMMIT}/ already exists; assets are never overwritten (a re-run is a no-op)."
           else
             # No encryption flags: the bucket default applies (aws-stack §16). `--sse aws:kms` alone would ask for the AWS-managed key.
-            aws s3 sync ./assets-out "s3://${bucket}/${COMMIT}/" --cache-control "public, max-age=31536000, immutable" --only-show-errors
+            aws s3 sync ./assets-out "s3://${bucket}/${IMAGE_COMMIT}/" --cache-control "public, max-age=31536000, immutable" --only-show-errors
           fi
           # Delete folders that are both beyond the last 10 releases and older than 90 days.
           python3 - <<'PY'
@@ -3685,20 +3689,25 @@ jobs:
     # notice, and the unlock (only with the token the prepare job took the lock with; it puts every service back while
     # the record is still rolling, for example after a cancel; if this job itself is lost, the next release that waits
     # sees this run has finished and takes the lock over). Every long step has its own limit, so a hang ends as a failed
-    # step and the always() steps still run. No packages scope: the API client publish is the api-client job after it.
-    # Outputs: the watch and rollback outcomes and the readiness result, for the notice and the API client.
+    # step and the always() steps still run. After the unlock (T356 S7, one job hop each saved): the API client publish
+    # (backend) and the version tag after a clean release only, then the notice, always (fail-open). The packages and
+    # contents write scopes are used by those two steps only.
+    # Outputs: the watch and rollback outcomes and the readiness result.
     needs: [prepare, build, db-bootstrap, deploy]
     if: ${{ always() && needs.prepare.result != 'skipped' && inputs.environment != 'prod' }}
     runs-on: onepeek-arm64-od
     # Above the sum of its step limits: the verify steps 10 + 5 + 10 + 8 + 8 + 2 + 25 = 68 (the delivery probe 8, T230),
-    # the deployment record 10 and the unlock 40 (migrate wait 15, put-back 20), with 10 minutes for the short steps that
-    # have no limit of their own (RV-111 N1). A named TIMEOUT_EXCEPTIONS entry (playbook §5.4a).
-    timeout-minutes: 130
+    # the deployment record 10 and the unlock 40 (migrate wait 15, put-back 20), the API client 1 + 2 + 6 + 3 = 12, the
+    # tag 1 and the notice 1 + 1 = 2 (T356 S7), with 11 minutes for the short steps that have no limit of their own
+    # (RV-111 N1). A named TIMEOUT_EXCEPTIONS entry (playbook §5.4a).
+    timeout-minutes: 145
     permissions:
-      contents: read
+      contents: write # the version tag step (REL-AUTOTAG)
       id-token: write
       deployments: write
       issues: write
+      packages: write # the API client publish step (backend)
+      actions: read # the notice's failed job and step, from this run's jobs API
     env:
       VERIFY_RUNS: ${{ !inputs.dry-run && (needs.deploy.result == 'success' || (needs.deploy.result == 'failure' && needs.deploy.outputs.previous != '')) }}
     outputs:
@@ -6468,43 +6477,39 @@ jobs:
           # --- release-lock end ---
           lock_finish
 
-  api-client:
-    # Backend only, after a successful release (the tag job's rule: clean watch, nothing rolled back):
-    # @onepeek/api-client, generated from the committed OpenAPI file, published to GitHub Packages as the stable
-    # <version> (the release's x.y.z, the same as its v<x.y.z> tag) under latest (UC-DEL-001 row 11, T112: until launch
-    # the release is the promotion). A version already published (a re-run, or RV-115) is skipped with a notice. Its
-    # own job so that only this one holds packages: write (least privilege), and after finish so the unlock never waits
-    # for the npm publish. Never for prod, which the prepare job refuses.
-    needs: [prepare, finish]
-    if: ${{ !cancelled() && !inputs.dry-run && inputs.image == 'backend' && needs.finish.result == 'success' && needs.finish.outputs.watch == 'success' && needs.finish.outputs.rollback != 'success' }}
-    runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: write
-    defaults:
-      run:
-        working-directory: clients/typescript
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      # --- After a successful release (T356 S7: the former api-client, tag and notify jobs, one job hop each, folded in
+      # here after the unlock, so the unlock never waits for them). A clean watch, nothing rolled back and every step
+      # before them green: success() && steps.watch.outcome == 'success' && steps.rollback.outcome != 'success'. ---
+      # @onepeek/api-client (backend only), generated from the committed OpenAPI file, published to GitHub Packages as
+      # the stable <version> (the release's x.y.z, the same as its v<x.y.z> tag) under latest (UC-DEL-001 row 11, T112:
+      # until launch the release is the promotion). A version already published (a re-run, or RV-115) is skipped with a
+      # notice. Never for prod, which the prepare job refuses.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: ${{ success() && !inputs.dry-run && inputs.image == 'backend' && steps.watch.outcome == 'success' && steps.rollback.outcome != 'success' }}
+        timeout-minutes: 1
         with:
           package_json_file: clients/typescript/package.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ success() && !inputs.dry-run && inputs.image == 'backend' && steps.watch.outcome == 'success' && steps.rollback.outcome != 'success' }}
+        timeout-minutes: 2
         with:
           node-version-file: clients/typescript/.node-version
           cache: pnpm
           cache-dependency-path: clients/typescript/pnpm-lock.yaml
-      - name: Install, generate and build
+      - name: API client. Install, generate and build
+        if: ${{ success() && !inputs.dry-run && inputs.image == 'backend' && steps.watch.outcome == 'success' && steps.rollback.outcome != 'success' }}
+        timeout-minutes: 6
+        working-directory: clients/typescript
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           pnpm install --frozen-lockfile
           pnpm generate
           pnpm build
-      - name: Publish the stable version under latest
+      - name: API client. Publish the stable version under latest
+        if: ${{ success() && !inputs.dry-run && inputs.image == 'backend' && steps.watch.outcome == 'success' && steps.rollback.outcome != 'success' }}
+        timeout-minutes: 3
+        working-directory: clients/typescript
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -6518,26 +6523,24 @@ jobs:
           fi
           npm pkg set version="${VERSION}"
           pnpm publish --tag latest --no-git-checks --access restricted
-
-  tag:
-    # REL-AUTOTAG (founder 2026-11-18): after a successful release only (the finish job succeeded with a clean alarm
-    # check, so the rollout, smoke and check passed and nothing was rolled back), tag the released commit v<version> in
-    # the caller repo, so the next release continues from it. Never for a dry run, a failed, cancelled or rolled-back
-    # run, or a run the order check skipped. Its own job so that only it holds contents: write (the caller's release
-    # job grants it). Idempotent: the tag already on this commit is fine (a re-run); on another commit (a release queued
-    # behind another used the same version, RV-115) it is a warning and this commit stays untagged. Any failure of this
-    # job leaves the notice SUCCESS with one "version tag ... not created" line. It never moves or deletes a tag.
-    needs: [prepare, finish]
-    if: ${{ !cancelled() && !inputs.dry-run && needs.finish.result == 'success' && needs.finish.outputs.watch == 'success' && needs.finish.outputs.rollback != 'success' }}
-    runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}
-    timeout-minutes: 3
-    permissions:
-      contents: write
-    outputs:
-      note: ${{ steps.tag.outputs.note }}
-    steps:
+      - name: The release result before the version tag (the needed jobs' results and this job's status so far)
+        # The notice's RESULTS: the tag step runs after the release is done and never decides the result (RV-115).
+        id: results
+        if: ${{ always() && !inputs.dry-run && needs.prepare.outputs.skip != 'true' }}
+        continue-on-error: true
+        env:
+          NEEDS: ${{ toJSON(needs.*.result) }}
+          JOB_STATUS: ${{ job.status }}
+        run: python3 -I -c 'import json,os;print("results="+json.dumps(json.loads(os.environ["NEEDS"])+[os.environ["JOB_STATUS"]]))' >> "$GITHUB_OUTPUT"
+      # REL-AUTOTAG (founder 2026-11-18): after a successful release only, tag the released commit v<version> in the
+      # caller repo, so the next release continues from it. Never for a dry run, a failed, cancelled or rolled-back run,
+      # or a run the order check skipped. Idempotent: the tag already on this commit is fine (a re-run); on another commit
+      # (a release queued behind another used the same version, RV-115) it is a warning and this commit stays untagged.
+      # A failure leaves the notice SUCCESS with one "version tag ... not created" line. It never moves or deletes a tag.
       - name: Tag the released commit v<version> (idempotent; never moves a tag)
         id: tag
+        if: ${{ success() && !inputs.dry-run && steps.watch.outcome == 'success' && steps.rollback.outcome != 'success' }}
+        timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -6564,26 +6567,14 @@ jobs:
             echo "::error::Creating ${tag} on ${GITHUB_SHA::12} failed: the release itself is done."; exit 1
           fi
           echo "Tagged ${GITHUB_SHA::12} ${tag}." >> "$GITHUB_STEP_SUMMARY"
-
-  notify:
-    # Last, after every other job, whatever happened: one Slack message to #deploys with the release's result (see the
-    # header: Release notices to Slack). Never for a dry run, prod, or a run the order check skipped. Fail-open by
-    # design: our small class, seconds long, continue-on-error on the job and every step, so a Slack or
-    # GitHub hiccup never fails or slows a release. Its steps are identical to release-notify.yml's
-    # (scripts/test_notify_release.py). F680, F694: never GitHub-hosted, prod and an unset runner included: a private
-    # repository's GitHub-hosted job is never started once the account's Actions minutes or spending limit run out, and a
-    # job never started is red despite continue-on-error.
-    needs: [prepare, build, db-bootstrap, deploy, finish, api-client, tag]
-    if: ${{ always() && !inputs.dry-run && inputs.environment != 'prod' && needs.prepare.outputs.skip != 'true' }}
-    runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}
-    timeout-minutes: 3
-    continue-on-error: true
-    permissions:
-      contents: read
-      actions: read # the failed job and step, from this run's jobs API
-    steps:
+      # Last, whatever happened: one Slack message to #deploys with the release's result (see the header: Release
+      # notices to Slack). Never for a dry run, prod (the job's own rule) or a run the order check skipped. Fail-open by
+      # design: continue-on-error on each of these three steps and short limits, so a Slack or GitHub hiccup never fails
+      # or slows a release (FAIL_OPEN in scripts/test_notify_release.py). The steps are release-notify.yml's notify
+      # job's (scripts/test_notify_release.py), with notify- ids.
       - name: This workflow's own commit (the notifier is read at it)
-        id: sha
+        id: notify-sha
+        if: ${{ always() && !inputs.dry-run && needs.prepare.outputs.skip != 'true' }}
         continue-on-error: true
         env:
           WORKFLOW_SHA: ${{ job.workflow_sha }}
@@ -6594,8 +6585,8 @@ jobs:
             echo "::warning::job.workflow_sha is '${WORKFLOW_SHA}', not a commit SHA: no release notice is posted; the release is not affected."
           fi
       - name: OnePeek/.github at that commit (scripts/notify_release.py only)
-        id: shared
-        if: ${{ steps.sha.outputs.ok == 'true' }}
+        id: notify-shared
+        if: ${{ always() && steps.notify-sha.outputs.ok == 'true' }}
         continue-on-error: true
         timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -6607,21 +6598,21 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: One release notice to Slack #deploys (never fails the release)
-        if: ${{ steps.shared.outcome == 'success' }}
+        if: ${{ always() && steps.notify-shared.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 1
         env:
           SLACK_WEBHOOK: ${{ secrets.SLACK_DEPLOYS_WEBHOOK }}
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          RESULTS: ${{ toJSON(needs.*.result) }}
-          ROLLBACK: ${{ needs.finish.outputs.rollback }}
-          WATCH: ${{ needs.finish.outputs.watch }}
-          STATUS: ${{ needs.finish.outputs.ready }}
+          RESULTS: ${{ steps.results.outputs.results }}
+          ROLLBACK: ${{ steps.rollback.outcome }}
+          WATCH: ${{ steps.watch.outcome }}
+          STATUS: ${{ steps.ready.outcome }}
           STATUS_PATH: ${{ inputs.image == 'backend' && '/api/status' || '/sign-in' }}
           STARTED: ${{ needs.prepare.outputs.started }}
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
           ALERTS_CHANNEL: ${{ inputs.alerts-channel }}
-          TAG: ${{ needs.tag.result }}
-          TAG_NOTE: ${{ needs.tag.outputs.note }}
+          TAG: ${{ steps.tag.outcome }}
+          TAG_NOTE: ${{ steps.tag.outputs.note }}
         run: python3 -I _gh/scripts/notify_release.py
