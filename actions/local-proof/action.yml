@@ -14,7 +14,7 @@
 #         with:
 #           persist-credentials: false
 #       - id: proof
-#         uses: OnePeek/.github/actions/local-proof@<sha of a v* tag> # vX.Y.Z
+#         uses: <this action, pinned to the commit of a v* tag, like every shared workflow>
 #         with:
 #           login: onepeek-pusher[bot]   # Vanguard settings [check] status_login
 #       - if: ${{ steps.proof.outputs.trusted != 'true' }}

@@ -17,7 +17,7 @@
 # Caller (push to dev):
 #
 #   image:
-#     uses: OnePeek/.github/.github/workflows/build-image.yml@<sha of a v* tag> # vX.Y.Z
+#     uses: <this workflow, pinned to the commit of a v* tag, like every other shared workflow>
 #     permissions:
 #       contents: read
 #       id-token: write   # the build role (push: true only; asked for either way by the job)
