@@ -123,7 +123,7 @@ on:
         description: The agents' GitHub App private key (with AGENTS_APP_CLIENT_ID). Required.
         required: true
       SLACK_DEPLOYS_WEBHOOK:
-        description: The #deploys incoming webhook (the organisation secret of the same name). Optional; unset, the notify job posts nothing and says so in a notice.
+        description: The #deploys incoming webhook (the organisation secret of the same name). Optional; unset, the Slack notice step of finish posts nothing and says so in a notice.
         required: false
 
 permissions: {}
@@ -132,9 +132,6 @@ env:
   COSIGN_EXPERIMENTAL: "1" # required by the OCI 1.1 referrers mode (delivery-pipelines §5)
   AWS_REGION: ap-south-1
   AWS_DEFAULT_REGION: ap-south-1
-  SYFT_VERSION: 1.55.0 # the Syft install step: pinned, checksum verified, both architectures
-  SYFT_SHA256_A: bb65249542db5fedeeb4d3f9b018b75e7264dbfbbb10486f044581a92f90490d # amd64
-  SYFT_SHA256_B: 929bd163db2d7cd2255d3bcb8967208079813d7b46b0c952f7b794d8e2c7d304 # arm64
   NAME: onepeek-${{ inputs.environment }}
   ENVIRONMENT: ${{ inputs.environment }}
   LOCK_SCOPE: ${{ inputs.image }} # the scope is derived from the image, never a free input (playbook §5.4a "Keys")
@@ -1313,7 +1310,7 @@ jobs:
       - name: Promote the image (signature and tree label checked again, release tag sha-<12> on the same manifest, SSM record)
         id: promote
         if: ${{ !inputs.dry-run }}
-        timeout-minutes: 5
+        timeout-minutes: 1 # seconds of work; the first role session's steps stay within 55 minutes (F668)
         env:
           IMAGE: ${{ inputs.image }}
           SIGNING_KEY: ${{ inputs.signing-key }}
