@@ -306,6 +306,11 @@ class ReadyReuse(unittest.TestCase):
             bad = subprocess.run(["bash", "-e", "-c", record["run"]], cwd=d, env={**base, "VERSION": "1 2"},
                                  capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
+            pathlib.Path(d, "tested-tree", "tested-tree.txt").unlink()
+            empty = subprocess.run(["bash", "-e", "-c", record["run"]], cwd=d, env={**base, "VERSION": ""},
+                                   capture_output=True, text=True)
+            self.assertEqual(empty.returncode, 0, empty.stderr)  # a runner that ignores the step's if: records nothing
+            self.assertFalse(pathlib.Path(d, "tested-tree", "tested-tree.txt").exists())
 
 
 if __name__ == "__main__":
