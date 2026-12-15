@@ -3,8 +3,8 @@
 # dev after the switch-over; playbook §5.4); prod is promote-only (promote.yml, UC-DEL-003), so this workflow refuses
 # environment prod. The caller only passes inputs. Five stages (foundation-reset W2.1: each job waits about a minute for
 # a runner, so the steps are grouped by stage, not one job per step), in order:
-# prepare (the cross-repo release lock and the order check, playbook §5.4; the version), build (build-image, or
-# build-web for web: build, scan, SBOM and sign, read back and verify the recorded digest), db-bootstrap (backend only;
+# prepare (the cross-repo release lock and the order check, playbook §5.4; the version; T356 S7: the tested image of
+# this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml), db-bootstrap (backend only;
 # a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, assets, the
 # rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
 # check; then, always, the deployment record and the unlock; one job since REL-FAST-2), the API client and the notice.
@@ -150,12 +150,20 @@ jobs:
     # The finish job ends it by its phase, always. Then the order check: a release of a commit older than what runs is a
     # skip. Then row 1, the version. Its limit is the wait cap (120) plus 15 (a named TIMEOUT_EXCEPTIONS entry, §5.4a).
     runs-on: onepeek-arm64-od
-    timeout-minutes: 135
+    timeout-minutes: 142   # the wait cap 120, 15 for its short steps, 2 + 5 for the image lookup (T356 S7)
     permissions:
       contents: read
       id-token: write
       actions: read
     outputs:
+      # The image (T356 S7): found=true when tree-<release tree> is in ECR, signed with the release key and labelled
+      # with this tree (or, in a dry run, the recorded release); image-commit is sha-<12> of the commit it was built
+      # from (the dev commit; the release commit when the build job builds it). found=false: the build job builds it.
+      found: ${{ steps.image.outputs.found }}
+      digest: ${{ steps.image.outputs.digest }}
+      image-ref: ${{ steps.image.outputs.image-ref }}
+      registry: ${{ steps.image.outputs.registry }}
+      image-commit: ${{ steps.image.outputs.commit }}
       attempt: ${{ steps.take.outputs.attempt }}
       token: ${{ steps.take.outputs.token }}
       skip: ${{ steps.order.outputs.skip }}
@@ -1083,14 +1091,17 @@ jobs:
             if ! full=$(git rev-parse --verify --quiet "${running#sha-}^{commit}"); then
               echo "::error::${svc} runs ${running}, which is not in this repository's history; the order cannot be checked, so nothing is deployed."; exit 1
             fi
+            # T356 S7: a promoted image carries the dev commit it was built from, not the release commit, so the rule is
+            # "what runs is contained in this commit": when it is not an ancestor of this commit (a newer release, or the
+            # dev commit of one), this older release is a skip. The release commit's own tag still compares as before.
             rc=0
-            git merge-base --is-ancestor "${GITHUB_SHA}" "${full}" || rc=$?
+            git merge-base --is-ancestor "${full}" "${GITHUB_SHA}" || rc=$?
             case "${rc}" in
-              0) skip=true
-                 echo "::notice::${svc} already runs ${running}, which includes this commit (${mine}): this release is a skip and changes nothing."
-                 echo "Skipped: ${svc} already runs ${running}, which includes ${mine}." >> "$GITHUB_STEP_SUMMARY"
+              1) skip=true
+                 echo "::notice::${svc} already runs ${running}, which this commit (${mine}) does not contain (newer): this release is a skip and changes nothing."
+                 echo "Skipped: ${svc} already runs ${running}, which ${mine} does not contain (newer)." >> "$GITHUB_STEP_SUMMARY"
                  break ;;
-              1) ;;
+              0) ;;
               *) echo "::error::git merge-base failed (${rc}); the order cannot be checked, so nothing is deployed."; exit 1 ;;
             esac
           done
@@ -1145,249 +1156,78 @@ jobs:
           images=$(python3 -c "import json,os;print(json.dumps([os.environ['IMAGE']]+[x for x in os.environ['EXTRA'].replace(',',' ').split() if x]))")
           { echo "version=${version}"; echo "commit=${commit}"; echo "images=${images}"; echo "started=$(date +%s)"; } >> "$GITHUB_OUTPUT"
           echo "Release of ${commit} (version ${version}) to ${ENVIRONMENT} started." >> "$GITHUB_STEP_SUMMARY"
-
-  build-image:
-    # Rows 2 to 4 and the digest record in one job: build and push sha-<12>, scan, SBOM and sign, then read back the
-    # signed digest recorded in SSM and verify its signature; the later jobs use only these outputs. In a dry run only
-    # the read-back runs: the digests are those of the latest release. Every image but web. Fast class, on our
-    # runners for every environment (founder ruling 2026-11-15, F694: no hosted fallback). Its token has no packages scope: only the web
-    # build reads @onepeek packages (least privilege, foundation-playbook §12a slice 2), which is why the web build is a
-    # second job with the same steps; one of the two is always skipped and takes no runner.
-    needs: prepare
-    if: ${{ needs.prepare.outputs.skip != 'true' && inputs.image != 'web' }}
-    runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-    outputs: &build-outputs
-      digests: ${{ steps.record.outputs.digests }}
-      digest: ${{ steps.record.outputs.digest }}
-      image-ref: ${{ steps.record.outputs.image-ref }}
-      registry: ${{ steps.record.outputs.registry }}
-      commit: ${{ steps.record.outputs.commit }}
-    steps: &build-steps
-      - name: This run attempt holds the release lock (a re-run of only some jobs does not)
-        env:
-          LOCKED_ATTEMPT: ${{ needs.prepare.outputs.attempt }}
-        run: |
-          if [ "${LOCKED_ATTEMPT}" != "${GITHUB_RUN_ATTEMPT}" ]; then
-            echo "::error::Attempt ${GITHUB_RUN_ATTEMPT} did not take the release lock (attempt '${LOCKED_ATTEMPT}' did). Re-run all jobs, not only the failed ones."
-            exit 1
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ inputs.role-to-assume }}
-          aws-region: ${{ env.AWS_REGION }}
-          role-session-name: ${{ github.event.repository.name }}-${{ github.run_id }}
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: ${{ !inputs.dry-run && runner.arch != 'ARM64' }}
-        with:
-          platforms: arm64
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: ${{ !inputs.dry-run }}
-      - name: Build for ARM64 and push sha-<12>
-        id: push
-        if: ${{ !inputs.dry-run }}
-        timeout-minutes: 20
-        env:
-          IMAGE: ${{ inputs.image }}
-          EXTRA: ${{ inputs.extra-images }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          COMMIT: ${{ needs.prepare.outputs.commit }}
-          NPM_TOKEN: ${{ inputs.image == 'web' && github.token || '' }} # web only; packages: read on build-web, each package grants this repo Actions read access
-        run: |
-          if [ -n "$(echo "${EXTRA:-}" | tr -d ' ,')" ]; then
-            echo "::error::No Dockerfile location is defined for the extra images '${EXTRA}' (delivery-pipelines §16: the sandbox image waits for document parsing)."
-            exit 1
-          fi
-          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
-          repo="${registry}/${NAME}/${IMAGE}"
-          # A re-run of this commit: sha-<12> is immutable in ECR and names this commit's build, so the image already
-          # there is reused (UC-DEL-001 row 2). It is scanned again, and signed if it was never recorded.
-          ecr_error=$(mktemp)   # outside the workspace: it is the Docker build context
-          if found=$(aws ecr describe-images --repository-name "${NAME}/${IMAGE}" --image-ids "imageTag=${COMMIT}" --query 'imageDetails[0].imageDigest' --output text 2>"${ecr_error}"); then
-            echo "Reusing ${IMAGE}:${COMMIT} (${found}): this commit was built before."
-            echo "digest=${found}" >> "$GITHUB_OUTPUT"
-            echo "${IMAGE}=${found}" > "digest-${IMAGE}.txt"
-            exit 0
-          elif ! grep -q ImageNotFoundException "${ecr_error}"; then
-            cat "${ecr_error}" >&2
-            exit 1
-          fi
-          aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
-          # Both tags are immutable in ECR. The ':buildcache' tag cannot be written twice in an immutable repository,
-          # so the cache is read always and written best effort (ignore-error); see the gap noted in the pull request.
-          # The version is metadata only, as SemVer build metadata on the commit: <version>+sha-<12> (playbook §5.2).
-          label="${VERSION}+${COMMIT}"
-          args=(--platform linux/arm64 --provenance=false
-            --label "org.opencontainers.image.version=${label}" --label "org.opencontainers.image.revision=${GITHUB_SHA}"
-            --cache-from "type=registry,ref=${repo}:buildcache"
-            --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"
-            --tag "${repo}:${COMMIT}"
-            --metadata-file meta.json --push)
-          # Baked into the image, never a start-up variable (aws-stack §16 "Image commit"): the backend's
-          # ONEPEEK_COMMIT, VERSION and REVISION; the web image's RELEASE (its WEB_RELEASE), which names its assets folder.
-          case "${IMAGE}" in
-            backend) args+=(--build-arg "ONEPEEK_COMMIT=${GITHUB_SHA}" --build-arg "VERSION=${label}" --build-arg "REVISION=${GITHUB_SHA}") ;;
-            web) args+=(--build-arg "RELEASE=${COMMIT}") ;;
-          esac
-          if [ -n "${NPM_TOKEN}" ]; then
-            args+=(--secret "id=npm_token,env=NPM_TOKEN")   # a BuildKit secret, never a build argument or layer
-          fi
-          docker buildx build "${args[@]}" .
-          digest=$(python3 -c "import json;print(json.load(open('meta.json'))['containerimage.digest'])")
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          echo "${IMAGE}=${digest}" > "digest-${IMAGE}.txt"
-      - name: The scanned image reference (registry, repository and digest)
-        id: login
-        if: ${{ !inputs.dry-run }}
-        env:
-          IMAGE: ${{ inputs.image }}
-        run: |
-          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
-          digest=$(cut -d= -f2 "digest-${IMAGE}.txt")
-          echo "ref=${registry}/${NAME}/${IMAGE}@${digest}" >> "$GITHUB_OUTPUT"
-      - name: The waiver file, only if the repository has one
-        id: waiver
-        if: ${{ !inputs.dry-run }}
-        run: |
-          if [ -f .trivyignore.yaml ]; then echo "file=.trivyignore.yaml" >> "$GITHUB_OUTPUT"; else echo "file=" >> "$GITHUB_OUTPUT"; fi
-      - name: Trivy, a critical finding blocks (DP5). Waivers only in .trivyignore.yaml, with a reason and an expiry date
-        if: ${{ !inputs.dry-run }}
-        timeout-minutes: 15
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ steps.login.outputs.ref }}
-          severity: CRITICAL
-          exit-code: "1"
-          ignore-unfixed: false
-          trivyignores: ${{ steps.waiver.outputs.file }}
-          version: v0.76.1
-        env:
-          TRIVY_PLATFORM: linux/arm64
-          # No registry password: Trivy reads the AWS credentials configure-aws-credentials exported (ecr:GetAuthorizationToken).
+      # Build once, promote (T356 S7, plan Contract 4): the dev build pushed this tree's tested image as tree-<tree sha>.
+      # Found and verified (signature against the release key, label info.onepeek.tree equal to this tree): the deploy job
+      # promotes that digest, with no build, scan, SBOM or test here. Not found or not verified: the build job runs
+      # build-image.yml (today's build path, about 5 minutes more), never a silent skip. The logic is
+      # scripts/image_identity.py of OnePeek/.github, read at this workflow's own commit.
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        if: ${{ steps.order.outputs.skip != 'true' }}
+        timeout-minutes: 2
         with:
           cosign-release: v2.6.5
-      - name: Cache the verified syft archive (the checksum is checked again on every use)
-        if: ${{ !inputs.dry-run }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: OnePeek/.github at this workflow's commit (scripts/image_identity.py only)
+        if: ${{ steps.order.outputs.skip != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ${{ runner.temp }}/release-tools/syft
-          key: syft-${{ env.SYFT_VERSION }}-${{ runner.arch }}-${{ env.SYFT_SHA256_A }}-${{ env.SYFT_SHA256_B }}
-      - name: Install syft (pinned, checksum verified)
-        if: ${{ !inputs.dry-run }}
-        env:
-          VERSION: ${{ env.SYFT_VERSION }}
-          SHA256_A: ${{ env.SYFT_SHA256_A }}
-          SHA256_B: ${{ env.SYFT_SHA256_B }}
-        run: |
-          case "${RUNNER_ARCH}" in
-            X64) asset=amd64; sha="${SHA256_A}" ;;
-            ARM64) asset=arm64; sha="${SHA256_B}" ;;
-            *) echo "::error::Unsupported runner architecture ${RUNNER_ARCH}."; exit 1 ;;
-          esac
-          dir="${RUNNER_TEMP}/release-tools/syft"; mkdir -p "${dir}"
-          archive="${dir}/syft_${VERSION}_linux_${asset}.tar.gz"
-          url="https://github.com/anchore/syft/releases/download/v${VERSION}/syft_${VERSION}_linux_${asset}.tar.gz"
-          # A cached archive is never trusted: it is checked like a fresh download, and a bad one is discarded (F125).
-          if [ -f "${archive}" ] && ! echo "${sha}  ${archive}" | sha256sum -c --quiet -; then
-            echo "::warning::The cached syft archive failed its checksum; discarding it."
-            rm -f "${archive}"
-          fi
-          if [ ! -f "${archive}" ]; then
-            # Retries with a delay ride out a download-host outage (504 for two hours: F125); the checksum below still decides.
-            if ! curl -sSfL --connect-timeout 15 --max-time 90 --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 300 -o "${archive}.part" "${url}"; then
-              rm -f "${archive}.part"
-              echo "::error::Could not download syft from github.com after retries (${url})."
-              exit 1
-            fi
-            mv "${archive}.part" "${archive}"
-          fi
-          if ! echo "${sha}  ${archive}" | sha256sum -c -; then
-            rm -f "${archive}"
-            echo "::error::The syft archive does not match its pinned SHA-256; not using it."
-            exit 1
-          fi
-          tar -xzf "${archive}" syft
-      - name: Syft SPDX SBOM, then sign and attest (no public transparency log; OCI 1.1 referrers)
-        if: ${{ !inputs.dry-run }}
-        timeout-minutes: 15
+          repository: OnePeek/.github
+          ref: ${{ job.workflow_sha }}
+          path: _gh
+          sparse-checkout: scripts/image_identity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The tested image of this tree (tree-<tree sha>, signed, labelled with this tree), or the build fallback
+        id: image
+        if: ${{ steps.order.outputs.skip != 'true' }}
+        timeout-minutes: 5
         env:
           IMAGE: ${{ inputs.image }}
           SIGNING_KEY: ${{ inputs.signing-key }}
-          COMMIT: ${{ needs.prepare.outputs.commit }}
-        run: |
-          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
-          digest=$(cut -d= -f2 "digest-${IMAGE}.txt")
-          ref="${registry}/${NAME}/${IMAGE}@${digest}"
-          aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
-          ./syft "registry:${ref}" -o spdx-json=sbom.spdx.json
-          # A reused image was signed and attested before its digest was recorded; the record step verifies the signature again.
-          recorded_digest=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/digest" --query Parameter.Value --output text 2>/dev/null || true)
-          recorded_commit=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --query Parameter.Value --output text 2>/dev/null || true)
-          if [ "${recorded_digest}" = "${digest}" ] && [ "${recorded_commit}" = "${COMMIT}" ]; then
-            echo "${IMAGE} ${COMMIT} is already signed and recorded."
-          else
-            # cosign v2.6.5 has --registry-referrers-mode on sign only; attest stores its OCI 1.1 referrer with --new-bundle-format (delivery-pipelines §4 row 4).
-            cosign sign --yes --tlog-upload=false --registry-referrers-mode=oci-1-1 --key "${SIGNING_KEY}" "${ref}"
-            cosign attest --yes --tlog-upload=false --new-bundle-format --type spdxjson \
-              --predicate sbom.spdx.json --key "${SIGNING_KEY}" "${ref}"
-          fi
-          aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/digest" --type String --overwrite --value "${digest}" >/dev/null
-          aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --type String --overwrite --value "${COMMIT}" >/dev/null
-          mv sbom.spdx.json "sbom-${IMAGE}.spdx.json"
-      - if: ${{ !inputs.dry-run }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sbom-${{ inputs.image }}
-          path: sbom-${{ inputs.image }}.spdx.json
-          retention-days: 7
-      - name: Read the recorded digests and verify each signature
-        id: record
-        timeout-minutes: 10
-        env:
-          IMAGES: ${{ needs.prepare.outputs.images }}
-          MAIN_IMAGE: ${{ inputs.image }}
-          SIGNING_KEY: ${{ inputs.signing-key }}
-          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
           DRY_RUN: ${{ inputs.dry-run }}
+          RELEASE_COMMIT: ${{ steps.v.outputs.commit }}
         run: |
           registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
-          aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
-          digests='{}'
-          for image in $(echo "${IMAGES}" | python3 -c "import json,sys;print(' '.join(json.load(sys.stdin)))"); do
-            digest=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${image}/digest" --query Parameter.Value --output text)
-            recorded=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${image}/commit" --query Parameter.Value --output text)
-            if [ "${DRY_RUN}" != "true" ] && [ "${recorded}" != "${RELEASE_COMMIT}" ]; then
-              echo "::error::${image}: SSM records commit ${recorded}, this release is ${RELEASE_COMMIT}."; exit 1
-            fi
-            cosign verify --experimental-oci11 --insecure-ignore-tlog=true --key "${SIGNING_KEY}" "${registry}/${NAME}/${image}@${digest}" >/dev/null
-            digests=$(echo "${digests}" | python3 -c "import json,sys;d=json.load(sys.stdin);d['${image}']='${digest}';print(json.dumps(d))")
-          done
-          commit="${RELEASE_COMMIT}"
-          if [ "${DRY_RUN}" = "true" ]; then commit=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${MAIN_IMAGE}/commit" --query Parameter.Value --output text); fi
-          main=$(echo "${digests}" | python3 -c "import json,sys;print(json.load(sys.stdin)['${MAIN_IMAGE}'])")
-          { echo "digests=${digests}"; echo "registry=${registry}"; echo "commit=${commit}"; echo "digest=${main}"
-            echo "image-ref=${registry}/${NAME}/${MAIN_IMAGE}@${main}"; } >> "$GITHUB_OUTPUT"
+          aws ecr get-login-password | cosign login "${registry}" --username AWS --password-stdin >/dev/null
+          tree=$(git rev-parse 'HEAD^{tree}')
+          if [ "${DRY_RUN}" = "true" ]; then
+            # A dry run builds nothing: it renders with the recorded release, signature verified (as before T356).
+            python3 -I _gh/scripts/image_identity.py recorded --name "${NAME}" --image "${IMAGE}" --key "${SIGNING_KEY}" --environment "${ENVIRONMENT}"
+            exit 0
+          fi
+          GITHUB_OUTPUT="" python3 -I _gh/scripts/image_identity.py lookup --name "${NAME}" --image "${IMAGE}" --key "${SIGNING_KEY}" \
+            --tree "${tree}" --release-commit "${RELEASE_COMMIT}" > image.txt
+          cat image.txt >> "$GITHUB_OUTPUT"
+          found=$(sed -n 's/^found=//p' image.txt)
+          if [ "${found}" = "true" ]; then
+            echo "Image: the tested $(sed -n 's/^digest=//p' image.txt) of tree ${tree} (built from $(sed -n 's/^commit=//p' image.txt)); no build." >> "$GITHUB_STEP_SUMMARY"
+          else
+            reason=$(sed -n 's/^reason=//p' image.txt)
+            echo "::warning::No verified image of tree ${tree}: ${reason}. The build job builds it (build-image.yml)."
+            echo "Image: build fallback, ${reason}." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-  build-web:
-    # The web image: the same steps and outputs as build-image, and the only job whose token reads packages (@onepeek/*
-    # from GitHub Packages, a BuildKit secret in the build). Same runner class as build-image.
+  build:
+    # The build fallback (T356 S7): only when prepare found no verified image of this tree (tree-<release tree> missing,
+    # its signature not verifying against the release key, or its labels not this tree). The shared build-image.yml
+    # (today's build steps: buildx for ARM64, Trivy, Syft SBOM, cosign sign and attest) builds the release tree, pushes
+    # tree-<tree> and verifies it; the deploy job then promotes it like a found image. Never a silent skip: prepare says
+    # why in the run summary. Pinned to a commit of this repository that has build-image.yml (moves to the v1.36.0 tag
+    # with every other pin, decision 1482). Needs the deploy role to trust build-image.yml (onepeek-infra
+    # release_workflows).
     needs: prepare
-    if: ${{ needs.prepare.outputs.skip != 'true' && inputs.image == 'web' }}
-    runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
-    timeout-minutes: 60
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && !inputs.dry-run && needs.prepare.outputs.found != 'true' && needs.prepare.outputs.attempt == format('{0}', github.run_attempt) }}
     permissions:
       contents: read
       id-token: write
-      packages: read # @onepeek/* from GitHub Packages for the web build
-    outputs: *build-outputs
-    steps: *build-steps
+      packages: read # web only: @onepeek/* in the build (build-image.yml's build-web job)
+    uses: OnePeek/.github/.github/workflows/build-image.yml@43c792368acdfa35874627e9d2278272a97bc90a # T356 build-once; moves to v1.36.0
+    with:
+      runner: ${{ inputs.runner }}
+      image: ${{ inputs.image }}
+      environment: ${{ inputs.environment }}
+      push: true
+      role-to-assume: ${{ inputs.role-to-assume }}
+      signing-key: ${{ inputs.signing-key }}
 
   db-bootstrap:
     # Step 4b (decision 148). Infra's reviewed workflow on its release branch registers and runs db-bootstrap with this
@@ -1396,17 +1236,17 @@ jobs:
     # Pinned to infra's release branch on purpose: the role trusts only job_workflow_ref
     # OnePeek/onepeek-infra/.github/workflows/db-bootstrap.yml@refs/heads/release (aws-stack §12).
     # Only in the attempt that took the release lock: a re-run of only some jobs skips it, and deploy is then skipped too.
-    # One of build-image and build-web is always skipped, so this job (and every later one) calls a status function.
-    needs: [prepare, build-image, build-web]
-    if: ${{ !cancelled() && (needs.build-image.result == 'success' || needs.build-web.result == 'success') && inputs.migrate && !inputs.dry-run && needs.prepare.outputs.attempt == format('{0}', github.run_attempt) }}
+    # The build job is skipped when prepare found the image, so this job (and every later one) calls a status function.
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && inputs.migrate && !inputs.dry-run && needs.prepare.outputs.attempt == format('{0}', github.run_attempt) }}
     permissions:
       contents: read
       id-token: write
     uses: OnePeek/onepeek-infra/.github/workflows/db-bootstrap.yml@release # zizmor: ignore[unpinned-uses] the role's trust names this ref
     with:
       environment: ${{ inputs.environment }}
-      digest: ${{ needs.build-image.outputs.digest || needs.build-web.outputs.digest }}
-      version: ${{ needs.build-image.outputs.commit || needs.build-web.outputs.commit }} # the commit sha-<12>: preprod artefacts carry no version (playbook §5.2)
+      digest: ${{ needs.prepare.outputs.digest || needs.build.outputs.digest }}
+      version: ${{ needs.prepare.outputs.image-commit }} # the commit sha-<12>: preprod artefacts carry no version (playbook §5.2)
       role-to-assume: ${{ inputs.db-bootstrap-role }}
       signing-key: ${{ inputs.signing-key }}
     secrets:
@@ -1418,19 +1258,20 @@ jobs:
     # web assets (web), the rollout, then the ops registration (backend; migrate is registered by its own step,
     # db-bootstrap by infra's db-bootstrap workflow, 4b, and db-rotate only by ci-apply). A failed step stops every step
     # after it, as a failed job stopped the jobs after it; the finish job rolls back once `previous` is recorded.
-    needs: [prepare, build-image, build-web, db-bootstrap]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && (needs.build-image.result == 'success' || needs.build-web.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
+    needs: [prepare, build, db-bootstrap]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
     runs-on: onepeek-arm64-od
-    timeout-minutes: 135   # above the sum of its step limits (128): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
+    timeout-minutes: 140   # above the sum of its step limits (135, with the promote 5 and the rollout phases 2; T356 S7): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
     permissions:
       contents: read
       id-token: write
     env:
-      # The digest the build job signed, recorded and verified (its record step); every render fills this image.
-      IMAGE_REF: ${{ needs.build-image.outputs.image-ref || needs.build-web.outputs.image-ref }}
-      REGISTRY: ${{ needs.build-image.outputs.registry || needs.build-web.outputs.registry }}
-      DIGESTS: ${{ needs.build-image.outputs.digests || needs.build-web.outputs.digests }}
-      COMMIT: ${{ needs.build-image.outputs.commit || needs.build-web.outputs.commit }}
+      # The image prepare found (tree-<tree>, verified) or the build job pushed; the promote step checks it again, tags
+      # it sha-<12 of its own commit> and records it before anything renders it (T356 S7).
+      IMAGE_REF: ${{ needs.prepare.outputs.image-ref || needs.build.outputs.image-ref }}
+      REGISTRY: ${{ needs.prepare.outputs.registry }}
+      DIGESTS: ${{ format('{{"{0}":"{1}"}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest) }}
+      COMMIT: ${{ needs.prepare.outputs.image-commit }}
     outputs:
       previous: ${{ steps.previous.outputs.previous }}
       services: ${{ steps.index.outputs.services }}
@@ -1455,6 +1296,40 @@ jobs:
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v2.6.5
+      - name: OnePeek/.github at this workflow's commit (scripts/image_identity.py only)
+        if: ${{ !inputs.dry-run }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OnePeek/.github
+          ref: ${{ job.workflow_sha }}
+          path: _gh
+          sparse-checkout: scripts/image_identity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Promote the image (signature and tree label checked again, release tag sha-<12> on the same manifest, SSM record)
+        id: promote
+        if: ${{ !inputs.dry-run }}
+        timeout-minutes: 5
+        env:
+          IMAGE: ${{ inputs.image }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+          DIGEST: ${{ needs.prepare.outputs.digest || needs.build.outputs.digest }}
+          FOUND: ${{ needs.prepare.outputs.found }}
+        run: |
+          # T356 S7, plan Contract 4: both paths (found, or built by the build job) pass the same checks here; a tree
+          # label other than this commit's tree, or a signature that does not verify, refuses the release. The tag
+          # names the commit the image was built from (the dev commit for a found image), as its baked VERSION/RELEASE do.
+          aws ecr get-login-password | cosign login "${REGISTRY}" --username AWS --password-stdin >/dev/null
+          tree=$(git rev-parse 'HEAD^{tree}')
+          python3 -I _gh/scripts/image_identity.py promote --name "${NAME}" --image "${IMAGE}" --key "${SIGNING_KEY}" \
+            --tree "${tree}" --digest "${DIGEST}" --environment "${ENVIRONMENT}"
+          tagged=$(sed -n 's/^tagged=//p' "$GITHUB_OUTPUT" | tail -n 1)
+          commit=$(sed -n 's/^commit=//p' "$GITHUB_OUTPUT" | tail -n 1)
+          if [ "${commit}" != "${COMMIT}" ]; then
+            echo "::error::The image was built from ${commit}, prepare named ${COMMIT}: nothing is deployed."; exit 1
+          fi
+          path=$([ "${FOUND}" = "true" ] && echo "found tree-${tree}, no build" || echo "built by build-image.yml")
+          echo "Promoted ${IMAGE}@${DIGEST} as ${commit} (${tagged}; ${path})." >> "$GITHUB_STEP_SUMMARY"
       - name: Pinned tools (PyYAML for the services file and ops, uv for the gateway routes) in a virtual environment
         timeout-minutes: 5
         run: |
@@ -3440,6 +3315,9 @@ jobs:
         id: roll
         timeout-minutes: 45   # each order's rollout and deploy-alarm bake up to 25 minutes, all orders within 40 (F661)
         env:
+          # Decision 1485 (T356 S7): poll describe-services every 10 s, not 15, so a finished order is seen sooner. The
+          # rollout itself (health checks, drain, ECS's alarm bake) is onepeek-infra's settings.
+          LOCK_STABLE_POLL_SECONDS: "10"
           SIGNING_KEY: ${{ inputs.signing-key }}
           VERSION: "" # the version tag is added only on promotion to prod (playbook §5.2)
           ORDERS: ${{ steps.index.outputs.groups }}
@@ -3651,6 +3529,42 @@ jobs:
             fi
           done 3< groups.txt
           echo "stable-at=$(date +%s)" >> "$GITHUB_OUTPUT"   # merge-to-running time in the notice (delivery-pipelines §12, §14)
+      - name: The ECS rollout phases (task started, healthy, old task stopped) from the service events, in the run summary
+        # T356 S7: the numbers behind the rollout wait (plan Q3). Read-only and after the roll, whatever its result.
+        if: ${{ always() && !inputs.dry-run && steps.roll.outcome != 'skipped' }}
+        timeout-minutes: 2
+        env:
+          SERVICES: ${{ steps.index.outputs.services }}
+        run: |
+          set +e   # a summary only: it never fails or rolls back a release
+          for svc in $(printf '%s' "${SERVICES:-[]}" | python3 -c "import json,sys;print(' '.join(json.load(sys.stdin)))"); do
+            aws ecs describe-services --cluster "${NAME}" --services "${svc}" --output json > "events-${svc}.json" || continue
+          done
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json, re
+          kinds = [("task started", re.compile(r"has started \d+ tasks?")), ("healthy", re.compile(r"registered \d+ targets?|reached a steady state|deployment .* completed")),
+                   ("old task stopped", re.compile(r"has stopped \d+ running tasks?|deregistered \d+ targets?"))]
+          print("\nECS rollout phases (oldest first; ECS service events):\n")
+          print("| service | time (UTC) | phase | event |\n|---|---|---|---|")
+          for path in sorted(glob.glob("events-*.json")):
+              svc = path[len("events-"):-len(".json")]
+              try:
+                  service = json.load(open(path))["services"][0]
+              except (OSError, ValueError, IndexError, KeyError):
+                  continue
+              start = min((d.get("createdAt") or "" for d in service.get("deployments") or [] if d.get("status") == "PRIMARY"), default="")
+              rows = []
+              for event in service.get("events") or []:
+                  at, message = str(event.get("createdAt", "")), str(event.get("message", ""))
+                  if start and at < start:
+                      continue
+                  phase = next((name for name, pattern in kinds if pattern.search(message)), "")
+                  if phase:
+                      rows.append((at, phase, message.replace("|", "/")[:160]))
+              for at, phase, message in sorted(rows):
+                  print("| %s | %s | %s | %s |" % (svc, at[:19].replace("T", " "), phase, message))
+          PY
+          exit 0
       - name: A fresh role session for the lambda and ops steps (F668, RV-111 S3)
         # The session minted before the record covers the record (5) and the rollout (45); the lambda step (10) and the ops
         # step (10) after them would bring the stretch to 70 minutes, past the 1-hour session. A second fresh session (same
@@ -3773,7 +3687,7 @@ jobs:
     # sees this run has finished and takes the lock over). Every long step has its own limit, so a hang ends as a failed
     # step and the always() steps still run. No packages scope: the API client publish is the api-client job after it.
     # Outputs: the watch and rollback outcomes and the readiness result, for the notice and the API client.
-    needs: [prepare, build-image, build-web, db-bootstrap, deploy]
+    needs: [prepare, build, db-bootstrap, deploy]
     if: ${{ always() && needs.prepare.result != 'skipped' && inputs.environment != 'prod' }}
     runs-on: onepeek-arm64-od
     # Above the sum of its step limits: the verify steps 10 + 5 + 10 + 8 + 8 + 2 + 25 = 68 (the delivery probe 8, T230),
@@ -3838,7 +3752,7 @@ jobs:
         if: ${{ env.VERIFY_RUNS == 'true' }}
         timeout-minutes: 5
         env:
-          DIGEST: ${{ needs.build-image.outputs.digest || needs.build-web.outputs.digest }}
+          DIGEST: ${{ needs.prepare.outputs.digest || needs.build.outputs.digest }}
           SERVICES: ${{ needs.deploy.outputs.services }}
         run: |
           for svc in $(echo "${SERVICES}" | python3 -c "import json,sys;print(' '.join(json.load(sys.stdin)))"); do
@@ -5670,7 +5584,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
           NEXT_VERSION: ${{ needs.prepare.outputs.version }}
-          DIGESTS: ${{ needs.build-image.outputs.digests || needs.build-web.outputs.digests }}
+          DIGESTS: ${{ format('{{"{0}":"{1}"}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest) }}
           SERVICES: ${{ needs.deploy.outputs.services }}
           WATCH: ${{ steps.watch.outcome }}
           ROLLBACK: ${{ steps.rollback.outcome }}
@@ -6659,7 +6573,7 @@ jobs:
     # (scripts/test_notify_release.py). F680, F694: never GitHub-hosted, prod and an unset runner included: a private
     # repository's GitHub-hosted job is never started once the account's Actions minutes or spending limit run out, and a
     # job never started is red despite continue-on-error.
-    needs: [prepare, build-image, build-web, db-bootstrap, deploy, finish, api-client, tag]
+    needs: [prepare, build, db-bootstrap, deploy, finish, api-client, tag]
     if: ${{ always() && !inputs.dry-run && inputs.environment != 'prod' && needs.prepare.outputs.skip != 'true' }}
     runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}
     timeout-minutes: 3
