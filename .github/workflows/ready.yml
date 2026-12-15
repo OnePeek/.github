@@ -155,6 +155,10 @@ jobs:
           VERSION: ${{ inputs.tested_tree }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
+          if [ -z "${VERSION}" ]; then
+            echo "tested_tree is not set: no record."
+            exit 0
+          fi
           if ! printf '%s' "${VERSION}" | grep -qE '^[A-Za-z0-9._-]{1,40}$'; then
             echo "::error::tested_tree must be a gate set version ([A-Za-z0-9._-], at most 40 characters)."
             exit 1
