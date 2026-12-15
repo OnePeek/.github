@@ -6,7 +6,13 @@ workflow file that already ran the gates on the same tree, and answers `reused=t
 
     TREE=<tree sha of this checkout> REPO=<owner/name> WORKFLOW_REF=<github.workflow_ref> GATES='tests,coverage' \
         SOURCE_EVENT=push SOURCE_BRANCH=dev EVENT_NAME=<github.event_name> SHA=<github.sha> \
-        PR_HEAD_SHA=<github.event.pull_request.head.sha> RUN_ID=<github.run_id> ARTIFACTS='' python3 reuse_green.py
+        PR_HEAD_SHA=<github.event.pull_request.head.sha> RUN_ID=<github.run_id> ARTIFACTS='' SOURCE_WORKFLOW='' \
+        python3 reuse_green.py
+
+SOURCE_WORKFLOW (optional, T356 decision 1496): a plain workflow file name of the same repository (`checks.yml`: no
+path, no other repository, [A-Za-z0-9._-] ending .yml or .yaml) whose runs are the source instead of this workflow's own
+(a design-system prerelease on push to dev reusing checks.yml's green pull request run). Empty: this workflow's file,
+read from WORKFLOW_REF. Every rule below reads "this workflow file" as the source file, the tested-tree record included.
 
 The source commit (whose run is reused):
 - SOURCE_EVENT `push` (a release pull request reusing the dev push run): PR_HEAD_SHA (the pull request's head, the dev
@@ -52,6 +58,7 @@ GATE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9 _./()-]{0,99}", re.ASCII)
 VERSION = re.compile(r"[A-Za-z0-9._-]{1,40}", re.ASCII)
 ARTIFACT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 RUN_ID = re.compile(r"[0-9]{1,20}", re.ASCII)
+WORKFLOW_FILE = re.compile(r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml", re.ASCII)  # a plain name, no path
 WORKFLOW_REF = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/(\.github/workflows/[A-Za-z0-9._-]+\.ya?ml)@\S+", re.ASCII)
 EVENTS = ("pull_request", "push")
 ARTIFACT = "tested-tree"
@@ -96,6 +103,13 @@ def parse_inputs(env: dict) -> dict:
     m = WORKFLOW_REF.fullmatch(env.get("WORKFLOW_REF", "").strip())
     if not m:
         raise BadInput(f"cannot tell the workflow file from WORKFLOW_REF {env.get('WORKFLOW_REF', '')[:120]!r}")
+    workflow = m.group(1)
+    source_workflow = env.get("SOURCE_WORKFLOW", "").strip()
+    if source_workflow:
+        if not WORKFLOW_FILE.fullmatch(source_workflow):
+            raise BadInput(f"source_workflow must be a workflow file name of this repository, like checks.yml (no path), "
+                           f"got {source_workflow[:60]!r}")
+        workflow = f".github/workflows/{source_workflow}"
     gates = [g.strip() for g in env.get("GATES", "").split(",") if g.strip()]
     if not gates:
         raise BadInput("gates is empty: name the jobs that must have passed (comma-separated)")
@@ -124,7 +138,7 @@ def parse_inputs(env: dict) -> dict:
     bad = [a for a in artifacts if not ARTIFACT_NAME.fullmatch(a)]
     if bad:
         raise BadInput(f"artifacts holds {bad[0][:60]!r}, which is not an artifact name")
-    return {"artifacts": artifacts, "tree": tree, "repo": repo, "workflow": m.group(1), "gates": gates, "event": event, "branch": branch,
+    return {"artifacts": artifacts, "tree": tree, "repo": repo, "workflow": workflow, "gates": gates, "event": event, "branch": branch,
             "version": version, "sha": sha, "pr_head": pr_head, "run_id": int(run_id) if run_id else 0}
 
 

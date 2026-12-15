@@ -258,6 +258,43 @@ class Artifacts(unittest.TestCase):
             self.assertTrue(out.read_text().endswith("source_run_id=\n"))
 
 
+class SourceWorkflow(unittest.TestCase):
+    """Decision 1496: source_workflow names another workflow file of the same repository as the source (a design-system
+    prerelease.yml on push to dev reusing checks.yml's pull request run); empty keeps the caller's own file."""
+
+    PRERELEASE = f"{REPO}/.github/workflows/prerelease.yml@refs/heads/dev"
+    fake = PullRequestSource.fake  # the same recorded pull request run, without re-running those tests here
+    push = PullRequestSource.push
+
+    def test_default_is_the_callers_own_workflow(self):
+        self.assertEqual(rg.parse_inputs(env())["workflow"], WF)
+        self.assertEqual(rg.parse_inputs(env(WORKFLOW_REF=self.PRERELEASE))["workflow"], ".github/workflows/prerelease.yml")
+        self.assertEqual(rg.parse_inputs(env(WORKFLOW_REF=self.PRERELEASE, SOURCE_WORKFLOW=" "))["workflow"],
+                         ".github/workflows/prerelease.yml")
+
+    def test_named_workflow_is_the_source(self):
+        fake = self.fake()
+        code, reused, url, line = self.push(fake, WORKFLOW_REF=self.PRERELEASE, SOURCE_WORKFLOW="checks.yml")
+        self.assertEqual((code, reused), (0, True), line)
+        self.assertTrue(url.endswith("/runs/21"))
+        self.assertTrue(any("actions/workflows/checks.yml/runs?" in " ".join(c) for c in fake.calls), fake.calls)
+
+    def test_the_other_rules_still_hold_for_a_named_source(self):
+        over = {"WORKFLOW_REF": self.PRERELEASE, "SOURCE_WORKFLOW": "checks.yml"}
+        for fake in (self.fake(record=f"{OTHER_TREE} {WF} 1\n"),  # another tree
+                     self.fake(record=f"{TREE} .github/workflows/prerelease.yml 1\n"),  # a record for another file
+                     self.fake(artifacts=[])):  # no tested-tree record
+            code, reused, _, line = self.push(fake, **over)
+            self.assertEqual((code, reused), (0, False), line)
+
+    def test_bad_names_fail_the_job(self):
+        for bad in ("../checks.yml", ".github/workflows/checks.yml", "OnePeek/other/checks.yml", "checks", "checks.sh",
+                    ".checks.yml", "a..yml", "checks.yml@main", "checks yml.yml", "check$.yml", "c" * 120 + ".yml"):
+            code, reused, _, line = decide(FakeGh(), SOURCE_WORKFLOW=bad)
+            self.assertEqual((code, reused), (1, False), bad)
+            self.assertIn("source_workflow", line, bad)
+
+
 class Inputs(unittest.TestCase):
     def test_bad_inputs_fail_the_job(self):
         for key, value in (("TREE", "x"), ("REPO", "../x"), ("WORKFLOW_REF", "nope"), ("GATES", " , "),
@@ -282,8 +319,10 @@ class ReuseWorkflow(unittest.TestCase):
     def test_inputs_outputs_and_runner(self):
         call = WORKFLOW[True]["workflow_call"]
         self.assertEqual(sorted(call["inputs"]),
-                         ["artifacts", "gate_version", "gates", "runner", "source_branch", "source_event"])
+                         ["artifacts", "gate_version", "gates", "runner", "source_branch", "source_event",
+                          "source_workflow"])
         self.assertEqual(call["inputs"]["artifacts"]["default"], "")
+        self.assertEqual(call["inputs"]["source_workflow"]["default"], "")
         self.assertTrue(call["inputs"]["gates"]["required"])
         self.assertTrue(call["inputs"]["source_event"]["required"])
         self.assertEqual(call["inputs"]["source_branch"]["default"], "dev")
@@ -302,6 +341,7 @@ class ReuseWorkflow(unittest.TestCase):
         self.assertIn("git rev-parse 'HEAD^{tree}'", step["run"])
         self.assertEqual(step["env"]["PR_HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
         self.assertEqual(step["env"]["ARTIFACTS"], "${{ inputs.artifacts }}")
+        self.assertEqual(step["env"]["SOURCE_WORKFLOW"], "${{ inputs.source_workflow }}")
         self.assertEqual(steps[2]["with"]["ref"], "${{ steps.version.outputs.sha }}")
 
 

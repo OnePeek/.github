@@ -1,6 +1,6 @@
 # Shared: reuse a green result for the same tree (T356, CI/CD under 10 min: each gate runs once per tree). A caller's
 # first job calls this workflow; it answers `reused=true` only when the newest completed run of the caller's same
-# workflow file, at the source commit and with event `source_event`, concluded success, every job named in `gates`
+# workflow file (or of `source_workflow`, a file of the same repository), at the source commit and with event `source_event`, concluded success, every job named in `gates`
 # concluded success there, and that run tested the same tree as this checkout. Anything not proven (no such run, a
 # failed or cancelled one, a skipped gate job, a missing or expired tested-tree record, a different tree, a failed read)
 # answers `reused=false` and the caller runs its full gates. One summary line either way. Logic and rules:
@@ -30,6 +30,7 @@
 #       artifacts: coverage-unit # optional (S11): source run artifacts that must be live; download them with
 #                               # actions/download-artifact `run-id: ${{ needs.reuse.outputs.source_run_id }}`,
 #                               # `github-token: ${{ github.token }}` (the job needs actions: read)
+#       source_workflow: checks.yml  # optional (decision 1496): reuse that workflow's runs, not the caller's own
 #   tests:
 #     needs: reuse
 #     if: ${{ !cancelled() && needs.reuse.result != 'failure' && needs.reuse.outputs.reused != 'true' }}
@@ -66,6 +67,10 @@ on:
         default: ""
       artifacts:
         description: "Optional comma-separated artifact names of the source run to pass on (T356 S11, e.g. backend unit coverage data): reused only when each is live there; the caller downloads them with actions/download-artifact run-id: <source_run_id>."
+        type: string
+        default: ""
+      source_workflow:
+        description: "Optional (T356, decision 1496): a workflow file name of this repository, like checks.yml (no path), whose runs are the source instead of the caller's own workflow (a prerelease on push to dev reusing checks.yml's pull request run). Empty (the default): the caller's own workflow file."
         type: string
         default: ""
     outputs:
@@ -143,6 +148,7 @@ jobs:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           GATE_VERSION: ${{ inputs.gate_version }}
           ARTIFACTS: ${{ inputs.artifacts }}
+          SOURCE_WORKFLOW: ${{ inputs.source_workflow }}
           SHA: ${{ github.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RUN_ID: ${{ github.run_id }}
