@@ -356,12 +356,14 @@ class ReadyWorkflow(unittest.TestCase):
     def test_one_job_named_ready_with_the_runner_input_and_no_hard_coded_label(self) -> None:  # F413
         self.assertEqual(list(self.DOC["jobs"]), ["ready"])
         runs_on = self.DOC["jobs"]["ready"]["runs-on"]
-        self.assertEqual(runs_on, "${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == "
+        self.assertEqual(runs_on, "${{ inputs.runs-on != 'onepeek-arm64-small' && inputs.runs-on || inputs.runner == "
+                                  "'public-hosted' && 'ubuntu-latest' || inputs.runner == "
                                   "'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}")
         inputs = self.DOC[True]["workflow_call"]["inputs"]
         self.assertEqual(sorted(inputs), ["always_block", "needs", "reproduce", "reuse_skippable", "reused", "runner",
-                                         "skip_draft", "skippable", "tested_tree", "warn"])
+                                         "runs-on", "skip_draft", "skippable", "tested_tree", "warn"])
         self.assertTrue(inputs["needs"]["required"])
+        self.assertEqual((inputs["runs-on"]["type"], inputs["runs-on"]["default"]), ("string", "onepeek-arm64-small"))
 
     def test_skip_draft_skips_the_job_only_on_a_draft_and_defaults_off(self) -> None:  # DEV-SPEED-1
         inputs = self.DOC[True]["workflow_call"]["inputs"]

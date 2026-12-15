@@ -71,6 +71,10 @@ on:
         description: "Upload the built image as artifact image-<image> (docker save, gzip, one day)."
         type: boolean
         default: false
+    secrets:
+      smoke-token:
+        description: "Optional: exposed as SMOKE_TOKEN to the caller's smoke script step only, nowhere else."
+        required: false
     outputs:
       tree:
         description: "The tree sha the image was built from."
@@ -239,6 +243,7 @@ jobs:
           IMAGE_REF: ${{ steps.id.outputs.local }}
           IMAGE_TREE: ${{ steps.id.outputs.tree }}
           IMAGE_COMMIT: ${{ steps.id.outputs.commit }}
+          SMOKE_TOKEN: ${{ secrets.smoke-token }}
         run: bash "${SMOKE}"
 
       - name: Save the built image for later jobs of this run

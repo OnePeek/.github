@@ -31,6 +31,18 @@ def uses(action: str) -> int:
     return index(lambda s: str(s.get("uses", "")).startswith(action + "@"))
 
 
+class SmokeToken(unittest.TestCase):
+    def test_optional_secret_reaches_only_the_smoke_step(self):
+        self.assertIs(CALL["secrets"]["smoke-token"]["required"], False)
+        for job in (BUILD, WEB):
+            hits = [s for s in job["steps"] if "secrets.smoke-token" in str(s)]
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["env"]["SMOKE_TOKEN"], "${{ secrets.smoke-token }}")
+            self.assertIn("Boot the built image", hits[0]["name"])
+        self.assertEqual(TEXT.count("secrets.smoke-token"), 1, "only in the one shared step list")
+        self.assertNotIn("secrets.smoke-token", str(WF.get("env")))
+
+
 class Inputs(unittest.TestCase):
     def test_inputs_and_outputs(self):
         self.assertEqual(sorted(CALL["inputs"]), ["context", "environment", "image", "push", "role-to-assume", "runner",
