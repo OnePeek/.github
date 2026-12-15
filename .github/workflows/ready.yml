@@ -78,10 +78,6 @@ on:
         description: "Space-separated job ids (gate jobs) that may pass as skipped only when reused is 'true' (T356)."
         type: string
         default: ""
-      runs-on:
-        description: "The runner label of the ready job (T356). The default is today's onepeek-arm64-small; any other value is used as given and wins over runner."
-        type: string
-        default: onepeek-arm64-small
       tested_tree:
         description: "Gate set version (T356). Set: a passing summary uploads artifact tested-tree, `<tree> <workflow file> <version>`, for reuse-green.yml."
         type: string
@@ -94,7 +90,7 @@ jobs:
   ready:
     # skip_draft: a draft pull request runs nothing here (the row reads skipped: red to the merge tool, F421).
     if: ${{ !(inputs.skip_draft && github.event.pull_request.draft) }}
-    runs-on: ${{ inputs.runs-on != 'onepeek-arm64-small' && inputs.runs-on || inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}
+    runs-on: ${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}
     timeout-minutes: 5
     steps:
       # The caller's workflow files at the run's commit: the summary checks that its job needs every other job.
