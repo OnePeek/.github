@@ -1,0 +1,392 @@
+# Shared: build a deployable image once per tree (T356, CI/CD under 10 min: layer 3, the merge to dev; Contract 4). The
+# steps are release-ecs.yml build-image/build-web's (buildx for ARM64, Trivy with .trivyignore.yaml, Syft SPDX SBOM,
+# cosign sign and attest as OCI 1.1 referrers), in this order, all in one job so nothing hops between build and boot:
+#   1. build for linux/arm64 and load it on the runner, labelled org.opencontainers.image.revision=<commit> and
+#      info.onepeek.tree=<tree>;
+#   2. Trivy: a critical finding blocks (DP5), waivers only in the caller's .trivyignore.yaml;
+#   3. the caller's smoke script (`smoke-script`) boots that exact image (IMAGE_REF, IMAGE_TREE and IMAGE_COMMIT in its
+#      environment); a red smoke stops here, so nothing unproven is ever pushed;
+#   4. only with `push: true`: push as <registry>/onepeek-<environment>/<image>:tree-<tree sha> (immutable in ECR; a tree
+#      already there is reused, never rebuilt), Syft SBOM, cosign sign, attest the SBOM and a build record (run_id,
+#      workflow, ref, repository, commit, tree), then cosign verify the pushed digest.
+# Until the build role trusted from dev exists (plan T356 S12, an infra apply that waits on a founder release
+# instruction, Q4), callers pass `push: false`: the image is built, scanned and booted, and nothing is pushed or signed.
+# `save: true` uploads the loaded image as artifact `image-<image>` (docker save, one day) for later jobs of the run
+# (for example e2e shards) that cannot pull an unpushed image.
+#
+# Caller (push to dev):
+#
+#   image:
+#     uses: OnePeek/.github/.github/workflows/build-image.yml@<sha of a v* tag> # vX.Y.Z
+#     permissions:
+#       contents: read
+#       id-token: write   # the build role (push: true only; asked for either way by the job)
+#       packages: read    # web only: @onepeek/* packages in the build
+#     with:
+#       runner: ${{ vars.RUNNER || 'github' }}
+#       image: backend
+#       smoke-script: scripts/image-smoke.sh
+#       push: false       # true once S12 is applied, with role-to-assume and signing-key
+#
+# Outputs: tree, tag (tree-<tree>), image-ref (the pushed <repo>@<digest>, or the local tag when not pushed), digest
+# (empty when not pushed), pushed.
+name: build-image
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: "onepeek (the default) or canary. Callers pass their repository's RUNNER setting, or github; github, onepeek, unset and any other value mean our runner class (F694, 2026-11-15: never GitHub-hosted). The job's class and this value choose runs-on (ci-runners.md section 5.3)."
+        type: string
+        default: onepeek
+      image:
+        description: "The image name: the ECR repository is onepeek-<environment>/<image>. web builds in the job whose token reads packages."
+        type: string
+        required: true
+      environment:
+        description: "The environment whose ECR repository receives the push."
+        type: string
+        default: preprod
+      context:
+        description: "The Docker build context (its Dockerfile is used), relative to the repository root."
+        type: string
+        default: "."
+      smoke-script:
+        description: "Optional: a script in the caller's repository, run with bash after the scan and before any push, with IMAGE_REF set to the built image. Red stops the job."
+        type: string
+        default: ""
+      push:
+        description: "Push, sign and attest the image as tree-<tree sha>. Needs role-to-assume and signing-key (the build role, plan T356 S12)."
+        type: boolean
+        default: false
+      role-to-assume:
+        description: "The build role (push: true only)."
+        type: string
+        default: ""
+      signing-key:
+        description: "The cosign key reference, for example awskms:///alias/onepeek-preprod-image-signing (push: true only)."
+        type: string
+        default: ""
+      save:
+        description: "Upload the built image as artifact image-<image> (docker save, gzip, one day)."
+        type: boolean
+        default: false
+    outputs:
+      tree:
+        description: "The tree sha the image was built from."
+        value: ${{ jobs.build.outputs.tree || jobs.build-web.outputs.tree }}
+      tag:
+        description: "tree-<tree sha>."
+        value: ${{ jobs.build.outputs.tag || jobs.build-web.outputs.tag }}
+      image-ref:
+        description: "The pushed <registry>/<repository>@<digest>, or the local tag when not pushed."
+        value: ${{ jobs.build.outputs.image-ref || jobs.build-web.outputs.image-ref }}
+      digest:
+        description: "The pushed digest, or empty when not pushed."
+        value: ${{ jobs.build.outputs.digest || jobs.build-web.outputs.digest }}
+      pushed:
+        description: "true when the image is in ECR at tree-<tree sha>, signed and attested."
+        value: ${{ jobs.build.outputs.pushed || jobs.build-web.outputs.pushed }}
+
+permissions: {}
+
+env:
+  COSIGN_EXPERIMENTAL: "1" # required by the OCI 1.1 referrers mode (delivery-pipelines §5)
+  AWS_REGION: ap-south-1
+  AWS_DEFAULT_REGION: ap-south-1
+  SYFT_VERSION: 1.55.0 # the Syft install step: pinned, checksum verified, both architectures
+  SYFT_SHA256_A: bb65249542db5fedeeb4d3f9b018b75e7264dbfbbb10486f044581a92f90490d # amd64
+  SYFT_SHA256_B: 929bd163db2d7cd2255d3bcb8967208079813d7b46b0c952f7b794d8e2c7d304 # arm64
+  NAME: onepeek-${{ inputs.environment }}
+
+jobs:
+  build:
+    # Every image but web. Its token has no packages scope: only the web build reads @onepeek packages (least
+    # privilege, foundation-playbook §12a slice 2), which is why web is a second job with the same steps; one of the
+    # two is always skipped and takes no runner.
+    if: ${{ inputs.image != 'web' }}
+    runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    outputs: &build-outputs
+      tree: ${{ steps.id.outputs.tree }}
+      tag: ${{ steps.id.outputs.tag }}
+      image-ref: ${{ steps.done.outputs.image-ref }}
+      digest: ${{ steps.done.outputs.digest }}
+      pushed: ${{ steps.done.outputs.pushed || 'false' }}
+    steps: &build-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image identity (tree, tag) and inputs
+        id: id
+        env:
+          IMAGE: ${{ inputs.image }}
+          CONTEXT: ${{ inputs.context }}
+          SMOKE: ${{ inputs.smoke-script }}
+          PUSH: ${{ inputs.push }}
+          ROLE: ${{ inputs.role-to-assume }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "${IMAGE}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || fail "image '${IMAGE}' is not an image name."
+          for p in "${CONTEXT}" "${SMOKE}"; do
+            if [ -n "${p}" ] && { [[ ! "${p}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${p}" == /* ]] || [[ "/${p}/" == */../* ]]; }; then
+              fail "'${p}' must be a path inside the repository."
+            fi
+          done
+          [ -d "${CONTEXT}" ] || fail "The build context '${CONTEXT}' does not exist."
+          [ -z "${SMOKE}" ] || [ -f "${SMOKE}" ] || fail "The smoke script '${SMOKE}' does not exist."
+          if [ "${PUSH}" = "true" ] && { [ -z "${ROLE}" ] || [ -z "${SIGNING_KEY}" ]; }; then
+            fail "push: true needs role-to-assume (the build role, plan T356 S12) and signing-key."
+          fi
+          tree=$(git rev-parse 'HEAD^{tree}')
+          { echo "tree=${tree}"; echo "tag=tree-${tree}"; echo "local=onepeek-build/${IMAGE}:tree-${tree}"
+            echo "commit=${GITHUB_SHA}"; echo "short=sha-${GITHUB_SHA:0:12}"; } >> "$GITHUB_OUTPUT"
+          echo "Building ${IMAGE} at tree ${tree} (commit ${GITHUB_SHA}), push ${PUSH}."
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        if: ${{ inputs.push }}
+        with:
+          role-to-assume: ${{ inputs.role-to-assume }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: ${{ github.event.repository.name }}-build-${{ github.run_id }}
+
+      - name: The tree's image in ECR (an image already pushed for this tree is reused, never rebuilt)
+        id: ecr
+        if: ${{ inputs.push }}
+        env:
+          IMAGE: ${{ inputs.image }}
+          TAG: ${{ steps.id.outputs.tag }}
+        run: |
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
+          echo "registry=${registry}" >> "$GITHUB_OUTPUT"
+          ecr_error=$(mktemp)   # outside the workspace: it is the Docker build context
+          if found=$(aws ecr describe-images --repository-name "${NAME}/${IMAGE}" --image-ids "imageTag=${TAG}" --query 'imageDetails[0].imageDigest' --output text 2>"${ecr_error}"); then
+            echo "Reusing ${IMAGE}:${TAG} (${found}): this tree was built and pushed before."
+            echo "found=${found}" >> "$GITHUB_OUTPUT"
+          elif ! grep -q ImageNotFoundException "${ecr_error}"; then
+            cat "${ecr_error}" >&2
+            exit 1
+          fi
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: ${{ steps.ecr.outputs.found == '' }}
+
+      - name: Build for ARM64 and load it on the runner
+        if: ${{ steps.ecr.outputs.found == '' }}
+        timeout-minutes: 20
+        env:
+          IMAGE: ${{ inputs.image }}
+          CONTEXT: ${{ inputs.context }}
+          LOCAL: ${{ steps.id.outputs.local }}
+          TREE: ${{ steps.id.outputs.tree }}
+          COMMIT: ${{ steps.id.outputs.commit }}
+          SHORT: ${{ steps.id.outputs.short }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          NPM_TOKEN: ${{ inputs.image == 'web' && github.token || '' }} # web only; packages: read on build-web, each package grants this repo Actions read access
+        run: |
+          args=(--platform linux/arm64 --provenance=false --load --tag "${LOCAL}"
+            --label "org.opencontainers.image.revision=${COMMIT}" --label "info.onepeek.tree=${TREE}")
+          # The registry layer cache only with the build role (push: true); without it the build starts cold. Its
+          # ':buildcache' tag is the one mutable tag, written best effort (release-ecs.yml's rule).
+          if [ -n "${REGISTRY}" ]; then
+            repo="${REGISTRY}/${NAME}/${IMAGE}"
+            args+=(--cache-from "type=registry,ref=${repo}:buildcache"
+              --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true")
+          fi
+          # Baked into the image, never a start-up variable (aws-stack §16 "Image commit"): the backend's
+          # ONEPEEK_COMMIT, VERSION and REVISION; the web image's RELEASE (its WEB_RELEASE), which names its assets
+          # folder. Built once at the merge to dev, they name the dev commit (release CD promotes the same tree).
+          case "${IMAGE}" in
+            backend) args+=(--build-arg "ONEPEEK_COMMIT=${COMMIT}" --build-arg "VERSION=0.0.0+${SHORT}" --build-arg "REVISION=${COMMIT}") ;;
+            web) args+=(--build-arg "RELEASE=${SHORT}") ;;
+          esac
+          if [ -n "${NPM_TOKEN}" ]; then
+            args+=(--secret "id=npm_token,env=NPM_TOKEN")   # a BuildKit secret, never a build argument or layer
+          fi
+          docker buildx build "${args[@]}" "${CONTEXT}"
+
+      - name: The waiver file, only if the repository has one
+        id: waiver
+        if: ${{ steps.ecr.outputs.found == '' }}
+        run: |
+          if [ -f .trivyignore.yaml ]; then echo "file=.trivyignore.yaml" >> "$GITHUB_OUTPUT"; else echo "file=" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Trivy, a critical finding blocks (DP5). Waivers only in .trivyignore.yaml, with a reason and an expiry date
+        if: ${{ steps.ecr.outputs.found == '' }}
+        timeout-minutes: 15
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.id.outputs.local }}
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false
+          trivyignores: ${{ steps.waiver.outputs.file }}
+          version: v0.76.1
+        env:
+          TRIVY_PLATFORM: linux/arm64
+
+      - name: Boot the built image (the caller's smoke script)
+        if: ${{ steps.ecr.outputs.found == '' && inputs.smoke-script != '' }}
+        timeout-minutes: 15
+        env:
+          SMOKE: ${{ inputs.smoke-script }}
+          IMAGE_REF: ${{ steps.id.outputs.local }}
+          IMAGE_TREE: ${{ steps.id.outputs.tree }}
+          IMAGE_COMMIT: ${{ steps.id.outputs.commit }}
+        run: bash "${SMOKE}"
+
+      - name: Save the built image for later jobs of this run
+        if: ${{ steps.ecr.outputs.found == '' && inputs.save }}
+        env:
+          LOCAL: ${{ steps.id.outputs.local }}
+          IMAGE: ${{ inputs.image }}
+        run: docker save "${LOCAL}" | gzip -1 > "${RUNNER_TEMP}/image-${IMAGE}.tar.gz"
+
+      - if: ${{ steps.ecr.outputs.found == '' && inputs.save }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ inputs.image }}
+          path: ${{ runner.temp }}/image-${{ inputs.image }}.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+      - name: Push tree-<tree sha> (only after the scan and the smoke)
+        id: push
+        if: ${{ inputs.push }}
+        env:
+          IMAGE: ${{ inputs.image }}
+          LOCAL: ${{ steps.id.outputs.local }}
+          TAG: ${{ steps.id.outputs.tag }}
+          FOUND: ${{ steps.ecr.outputs.found }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          repo="${REGISTRY}/${NAME}/${IMAGE}"
+          if [ -n "${FOUND}" ]; then
+            digest="${FOUND}"
+          else
+            docker tag "${LOCAL}" "${repo}:${TAG}"
+            docker push "${repo}:${TAG}"
+            digest=$(aws ecr describe-images --repository-name "${NAME}/${IMAGE}" --image-ids "imageTag=${TAG}" --query 'imageDetails[0].imageDigest' --output text)
+          fi
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for ${repo}:${TAG} (got '${digest}')."; exit 1; }
+          { echo "digest=${digest}"; echo "ref=${repo}@${digest}"; } >> "$GITHUB_OUTPUT"
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        if: ${{ inputs.push }}
+        with:
+          cosign-release: v2.6.5
+
+      - name: Cache the verified syft archive (the checksum is checked again on every use)
+        if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-tools/syft
+          key: syft-${{ env.SYFT_VERSION }}-${{ runner.arch }}-${{ env.SYFT_SHA256_A }}-${{ env.SYFT_SHA256_B }}
+
+      - name: Install syft (pinned, checksum verified)
+        if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
+        env:
+          VERSION: ${{ env.SYFT_VERSION }}
+          SHA256_A: ${{ env.SYFT_SHA256_A }}
+          SHA256_B: ${{ env.SYFT_SHA256_B }}
+        run: |
+          case "${RUNNER_ARCH}" in
+            X64) asset=amd64; sha="${SHA256_A}" ;;
+            ARM64) asset=arm64; sha="${SHA256_B}" ;;
+            *) echo "::error::Unsupported runner architecture ${RUNNER_ARCH}."; exit 1 ;;
+          esac
+          dir="${RUNNER_TEMP}/release-tools/syft"; mkdir -p "${dir}"
+          archive="${dir}/syft_${VERSION}_linux_${asset}.tar.gz"
+          url="https://github.com/anchore/syft/releases/download/v${VERSION}/syft_${VERSION}_linux_${asset}.tar.gz"
+          # A cached archive is never trusted: it is checked like a fresh download, and a bad one is discarded (F125).
+          if [ -f "${archive}" ] && ! echo "${sha}  ${archive}" | sha256sum -c --quiet -; then
+            echo "::warning::The cached syft archive failed its checksum; discarding it."
+            rm -f "${archive}"
+          fi
+          if [ ! -f "${archive}" ]; then
+            # Retries with a delay ride out a download-host outage (504 for two hours: F125); the checksum below still decides.
+            if ! curl -sSfL --connect-timeout 15 --max-time 90 --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 300 -o "${archive}.part" "${url}"; then
+              rm -f "${archive}.part"
+              echo "::error::Could not download syft from github.com after retries (${url})."
+              exit 1
+            fi
+            mv "${archive}.part" "${archive}"
+          fi
+          if ! echo "${sha}  ${archive}" | sha256sum -c -; then
+            rm -f "${archive}"
+            echo "::error::The syft archive does not match its pinned SHA-256; not using it."
+            exit 1
+          fi
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}" syft
+
+      - name: Syft SPDX SBOM, then sign and attest the SBOM and the build record (no public transparency log; OCI 1.1 referrers)
+        if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
+        timeout-minutes: 15
+        env:
+          IMAGE: ${{ inputs.image }}
+          REF: ${{ steps.push.outputs.ref }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+          TREE: ${{ steps.id.outputs.tree }}
+          COMMIT: ${{ steps.id.outputs.commit }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          out="${RUNNER_TEMP}/sbom-${IMAGE}.spdx.json"
+          "${RUNNER_TEMP}/syft" "registry:${REF}" -o "spdx-json=${out}"
+          # Contract 4: the build record names the run, the workflow and the ref, so release CD can tell a dev build.
+          python3 -I -c 'import json,os,sys;json.dump({k.lower(): os.environ[k] for k in ("REPO","RUN_ID","WORKFLOW_REF","GIT_REF","COMMIT","TREE")}, sys.stdout)' > "${RUNNER_TEMP}/build-record.json"
+          # cosign v2.6.5 has --registry-referrers-mode on sign only; attest stores its OCI 1.1 referrer with --new-bundle-format (delivery-pipelines §4 row 4).
+          cosign sign --yes --tlog-upload=false --registry-referrers-mode=oci-1-1 --key "${SIGNING_KEY}" "${REF}"
+          cosign attest --yes --tlog-upload=false --new-bundle-format --type spdxjson \
+            --predicate "${out}" --key "${SIGNING_KEY}" "${REF}"
+          cosign attest --yes --tlog-upload=false --new-bundle-format --type https://onepeek.info/attestations/build/v1 \
+            --predicate "${RUNNER_TEMP}/build-record.json" --key "${SIGNING_KEY}" "${REF}"
+
+      - if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ inputs.image }}
+          path: ${{ runner.temp }}/sbom-${{ inputs.image }}.spdx.json
+          retention-days: 7
+
+      - name: Result (verify the pushed signature)
+        id: done
+        env:
+          PUSHED: ${{ inputs.push }}
+          REF: ${{ steps.push.outputs.ref }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          LOCAL: ${{ steps.id.outputs.local }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+          FOUND: ${{ steps.ecr.outputs.found }}
+        run: |
+          if [ "${PUSHED}" = "true" ]; then
+            cosign verify --experimental-oci11 --insecure-ignore-tlog=true --key "${SIGNING_KEY}" "${REF}" >/dev/null
+            { echo "image-ref=${REF}"; echo "digest=${DIGEST}"; echo "pushed=true"; } >> "$GITHUB_OUTPUT"
+            line="build-image: ${REF} signed and verified$([ -n "${FOUND}" ] && echo ' (reused: this tree was pushed before)')."
+          else
+            { echo "image-ref=${LOCAL}"; echo "digest="; echo "pushed=false"; } >> "$GITHUB_OUTPUT"
+            line="build-image: ${LOCAL} built, scanned and booted; not pushed (push: false)."
+          fi
+          echo "${line}"
+          echo "${line}" >> "$GITHUB_STEP_SUMMARY"
+
+  build-web:
+    # The web image: the same steps and outputs as build, and the only job whose token reads packages (@onepeek/* from
+    # GitHub Packages, a BuildKit secret in the build). Same runner class as build.
+    if: ${{ inputs.image == 'web' }}
+    runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      packages: read # @onepeek/* from GitHub Packages for the web build
+    outputs: *build-outputs
+    steps: *build-steps
