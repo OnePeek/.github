@@ -20,14 +20,22 @@
 #     needs: [fast, tests, build]
 #     uses: <this workflow, pinned to the commit of a v* tag, like every other shared workflow>
 #     with:
-#       runner: ${{ vars.RUNNER || 'github' }}
+#       runner: ${{ vars.RUNNER || 'github' }}   # or shard (T356): the summary runs on the shards' class
 #       needs: ${{ toJSON(needs) }}
 #       skippable: build             # optional: jobs a path filter may skip (space-separated)
 #       warn: e2e-layout             # optional: jobs shown but never blocking (ready.py rule 5)
 #       always_block: build tests    # optional: on a Dependabot PR only these block, the rest warn (rule 7)
 #       skip_draft: true             # optional: no run on a draft pull request (see above)
+#       reused: ${{ needs.reuse.outputs.reused }}   # optional (T356): reuse-green.yml's answer
+#       reuse_skippable: tests e2e   # optional (T356): jobs that may pass as skipped only when reused is 'true'
+#       tested_tree: "1"             # optional (T356): gate set version; record this run's tree (artifact tested-tree)
 #       reproduce: |                 # optional: <job>: <command>, shown for a job that did not pass
 #         tests: uv run pytest
+# Reuse (T356, reuse-green.yml): a gate job the caller skips because reuse-green answered reused=true passes as
+# skipped only when `reused` is exactly 'true' and the job is listed in `reuse_skippable` (added to `skippable` for
+# that run alone); with any other `reused` a skipped gate job fails as before. `tested_tree` (a gate set version,
+# [A-Za-z0-9._-]) makes a passing summary upload artifact `tested-tree` (30 days): one line `<tree sha of the
+# checked-out commit, the merge ref on a pull request> <caller workflow file> <version>`, read by reuse-green.yml.
 #   A job may set output `flaky` (tests that passed on their one retry): shown as FLAKY, never blocking (rule 6).
 name: ready
 
@@ -35,7 +43,7 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: "onepeek (the default), canary or public-hosted. Callers pass their repository's RUNNER setting, or github; github, onepeek, unset and any other value mean our runner class (F694, 2026-11-15: never GitHub-hosted). public-hosted is for the public repos' own CI only (scripts/check_runner_labels.py). The job's class and this value choose runs-on (ci-runners.md section 5.3)."
+        description: "onepeek (the default), canary, shard or public-hosted. shard (T356, decision 1489) runs the summary on the test shards' (fast) class instead of the small class, so it does not queue for a small machine; set it only where the shards run on that class. Callers pass their repository's RUNNER setting, or github; github, onepeek, unset and any other value mean our runner class (F694, 2026-11-15: never GitHub-hosted). public-hosted is for the public repos' own CI only (scripts/check_runner_labels.py). The job's class and this value choose runs-on (ci-runners.md section 5.3)."
         type: string
         default: onepeek
       needs:
@@ -62,6 +70,18 @@ on:
         description: "true: skip this job on a draft pull request (no runner, a skipped row) and check that every caller workflow skipping on a draft re-runs on ready_for_review (ready.py rule 4)."
         type: boolean
         default: false
+      reused:
+        description: "reuse-green.yml's reused output (T356). Exactly 'true' lets the jobs in reuse_skippable pass as skipped."
+        type: string
+        default: ""
+      reuse_skippable:
+        description: "Space-separated job ids (gate jobs) that may pass as skipped only when reused is 'true' (T356)."
+        type: string
+        default: ""
+      tested_tree:
+        description: "Gate set version (T356). Set: a passing summary uploads artifact tested-tree, `<tree> <workflow file> <version>`, for reuse-green.yml."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -70,7 +90,7 @@ jobs:
   ready:
     # skip_draft: a draft pull request runs nothing here (the row reads skipped: red to the merge tool, F421).
     if: ${{ !(inputs.skip_draft && github.event.pull_request.draft) }}
-    runs-on: ${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}
+    runs-on: ${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || inputs.runner == 'shard' && 'onepeek-arm64' || 'onepeek-arm64-small' }}
     timeout-minutes: 5
     steps:
       # The caller's workflow files at the run's commit: the summary checks that its job needs every other job.
@@ -114,7 +134,7 @@ jobs:
       - name: Every job passed (the table, job | result | how to reproduce locally)
         env:
           NEEDS: ${{ inputs.needs }}
-          SKIPPABLE: ${{ inputs.skippable }}
+          SKIPPABLE: ${{ inputs.reused == 'true' && format('{0} {1}', inputs.skippable, inputs.reuse_skippable) || inputs.skippable }}
           WARN: ${{ inputs.warn }}
           ALWAYS_BLOCK: ${{ inputs.always_block }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -128,13 +148,45 @@ jobs:
           "${RUNNER_TEMP}/ready/bin/pip" install --quiet pyyaml==6.0.3
           "${RUNNER_TEMP}/ready/bin/python" -I _shared/scripts/ready.py
 
+      # T356: the tree this passing run tested, for reuse-green.yml (only when the caller sets tested_tree).
+      - name: Record the tested tree (tested_tree set)
+        if: ${{ inputs.tested_tree != '' }}
+        env:
+          VERSION: ${{ inputs.tested_tree }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          if [ -z "${VERSION}" ]; then
+            echo "tested_tree is not set: no record."
+            exit 0
+          fi
+          if ! printf '%s' "${VERSION}" | grep -qE '^[A-Za-z0-9._-]{1,40}$'; then
+            echo "::error::tested_tree must be a gate set version ([A-Za-z0-9._-], at most 40 characters)."
+            exit 1
+          fi
+          file="${WORKFLOW_REF#*/*/}"
+          file="${file%%@*}"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          mkdir -p "${RUNNER_TEMP}/tested-tree"
+          printf '%s %s %s\n' "${tree}" "${file}" "${VERSION}" > "${RUNNER_TEMP}/tested-tree/tested-tree.txt"
+          cat "${RUNNER_TEMP}/tested-tree/tested-tree.txt"
+
+      - name: Upload the tested tree (tested_tree set)
+        if: ${{ inputs.tested_tree != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-tree
+          path: ${{ runner.temp }}/tested-tree/tested-tree.txt
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
       - name: Job usage (CPU, memory, disk and instance type, as a notice; S0 runner sizes)
         # Measurement only: scripts/job_usage.py verbatim (scripts/test_job_usage.py), never fails or slows the job.
         if: ${{ always() && runner.environment != 'github-hosted' }}
         continue-on-error: true
         timeout-minutes: 1
         env:
-          RUNNER_CLASS: light
+          RUNNER_CLASS: ${{ inputs.runner == 'shard' && 'fast' || 'light' }}  # the class this run is on (T356)
           RUNNER_INPUT: ${{ inputs.runner }}
         run: |
           cat > "$RUNNER_TEMP/job_usage.py" <<'PY'

@@ -1,0 +1,168 @@
+# Shared: reuse a green result for the same tree (T356, CI/CD under 10 min: each gate runs once per tree). A caller's
+# first job calls this workflow; it answers `reused=true` only when the newest completed run of the caller's same
+# workflow file (or of `source_workflow`, a file of the same repository), at the source commit and with event `source_event`, concluded success, every job named in `gates`
+# concluded success there, and that run tested the same tree as this checkout. Anything not proven (no such run, a
+# failed or cancelled one, a skipped gate job, a missing or expired tested-tree record, a different tree, a failed read)
+# answers `reused=false` and the caller runs its full gates. One summary line either way. Logic and rules:
+# scripts/reuse_green.py at the caller's pin.
+#
+# Sources:
+# - source_event: push   a release pull request (or a workflow_dispatch on a dev commit) reuses the push run on
+#                        `source_branch` at the pull request's head; that commit's tree is compared.
+# - source_event: pull_request   a push to `source_branch` reuses the run of the pull request merged as that commit;
+#                        the tree its `ready` job recorded (ready.yml `tested_tree`, artifact `tested-tree`) is compared.
+#
+# Caller (gate jobs skip on reuse; ready.yml passes them as skipped only when reused is true):
+#
+#   reuse:
+#     if: ${{ github.event_name == 'pull_request' && github.base_ref == 'release' }}
+#     uses: <this workflow, pinned to the commit of a v* tag, like every other shared workflow>
+#     permissions:
+#       actions: read          # the source run, its jobs and its tested-tree artifact
+#       contents: read         # the source commit's tree
+#       pull-requests: read    # the pull request merged as a commit (source_event: pull_request)
+#     with:
+#       runner: ${{ vars.RUNNER || 'github' }}
+#       gates: tests,coverage   # job names (as the run's jobs list shows them; `g / ...` and `g (...)` match g)
+#       source_event: push
+#       source_branch: dev
+#       gate_version: "1"       # optional: must equal the version the source run's ready job recorded
+#       artifacts: coverage-unit # optional (S11): source run artifacts that must be live; download them with
+#                               # actions/download-artifact `run-id: ${{ needs.reuse.outputs.source_run_id }}`,
+#                               # `github-token: ${{ github.token }}` (the job needs actions: read)
+#       source_workflow: checks.yml  # optional (decision 1496): reuse that workflow's runs, not the caller's own
+#   tests:
+#     needs: reuse
+#     if: ${{ !cancelled() && needs.reuse.result != 'failure' && needs.reuse.outputs.reused != 'true' }}
+#     ...
+#   ready:
+#     with:
+#       reused: ${{ needs.reuse.outputs.reused }}
+#       reuse_skippable: tests coverage
+#       tested_tree: "1"        # record this run's tree for a later reuse (artifact tested-tree)
+name: reuse-green
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: "onepeek (the default), canary or public-hosted. Callers pass their repository's RUNNER setting, or github; github, onepeek, unset and any other value mean our runner class (F694, 2026-11-15: never GitHub-hosted). public-hosted is for the public repos' own CI only (scripts/check_runner_labels.py). The job's class and this value choose runs-on (ci-runners.md section 5.3)."
+        type: string
+        default: onepeek
+      gates:
+        description: "Comma-separated job names that must have concluded success in the source run."
+        type: string
+        required: true
+      source_event:
+        description: "pull_request (a push reusing the merged pull request's run) or push (a release pull request reusing the push run)."
+        type: string
+        required: true
+      source_branch:
+        description: "The branch the source belongs to: the push run's branch, or the base the pull request merged into."
+        type: string
+        default: dev
+      gate_version:
+        description: "Optional gate set version: when set, a pull_request source's tested-tree record must carry it."
+        type: string
+        default: ""
+      artifacts:
+        description: "Optional comma-separated artifact names of the source run to pass on (T356 S11, e.g. backend unit coverage data): reused only when each is live there; the caller downloads them with actions/download-artifact run-id: <source_run_id>."
+        type: string
+        default: ""
+      source_workflow:
+        description: "Optional (T356, decision 1496): a workflow file name of this repository, like checks.yml (no path), whose runs are the source instead of the caller's own workflow (a prerelease on push to dev reusing checks.yml's pull request run). Empty (the default): the caller's own workflow file."
+        type: string
+        default: ""
+    outputs:
+      reused:
+        description: "true when the source run proved the same tree green; false otherwise (run the full gates)."
+        value: ${{ jobs.reuse.outputs.reused }}
+      source_run:
+        description: "The URL of the source run that was considered, or empty."
+        value: ${{ jobs.reuse.outputs.source_run }}
+      source_run_id:
+        description: "The reused source run's id (where the passed-on artifacts are), or empty when not reused."
+        value: ${{ jobs.reuse.outputs.source_run_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  reuse:
+    runs-on: ${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}
+    timeout-minutes: 5
+    permissions:
+      actions: read         # the source run, its jobs and its tested-tree artifact
+      contents: read        # the source commit's tree
+      pull-requests: read   # the pull request merged as a commit
+    outputs:
+      reused: ${{ steps.reuse.outputs.reused || 'false' }}
+      source_run: ${{ steps.reuse.outputs.source_run }}
+      source_run_id: ${{ steps.reuse.outputs.source_run_id }}
+    steps:
+      # The caller at the run's commit: its tree is the one compared, and its workflows hold the pin.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+
+      # The script is this workflow's own repository at the commit the caller pinned (ready.yml's way). A local call
+      # inside OnePeek/.github has no pin: it uses this run's commit. Any other caller without a pin fails (fail closed).
+      - name: This workflow's version (the caller's pin of reuse-green.yml)
+        id: version
+        env:
+          FILE: reuse-green.yml
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          sha=$(grep -rhoiE "OnePeek/\.github/\.github/workflows/${FILE//./\\.}@[0-9a-f]{40}" .github/workflows 2>/dev/null | head -n 1 | cut -d@ -f2 || true)
+          if [ -z "${sha}" ]; then
+            if [ "$(printf '%s' "${REPO}" | tr '[:upper:]' '[:lower:]')" != "onepeek/.github" ]; then
+              echo "::error::No pin of OnePeek/.github/.github/workflows/${FILE}@<commit SHA> in .github/workflows: call ${FILE} pinned by commit SHA."
+              exit 1
+            fi
+            sha="${RUN_SHA}"
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "${FILE} runs at ${sha}"
+
+      - name: OnePeek/.github at that version (its scripts)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OnePeek/.github
+          ref: ${{ steps.version.outputs.sha }}
+          path: _shared
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+
+      - name: Reuse the source run when it proved the same tree green
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          GATES: ${{ inputs.gates }}
+          SOURCE_EVENT: ${{ inputs.source_event }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          GATE_VERSION: ${{ inputs.gate_version }}
+          ARTIFACTS: ${{ inputs.artifacts }}
+          SOURCE_WORKFLOW: ${{ inputs.source_workflow }}
+          SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          TREE=$(git rev-parse 'HEAD^{tree}')
+          export TREE
+          python3 -I _shared/scripts/reuse_green.py
+
+      - name: Job usage (CPU, memory, disk and instance type, as a notice; S0 runner sizes)
+        # Measurement only: scripts/job_usage.py at this workflow's pin, never fails or slows the job.
+        if: ${{ always() && runner.environment != 'github-hosted' && steps.version.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          RUNNER_CLASS: light
+          RUNNER_INPUT: ${{ inputs.runner }}
+        run: python3 -I _shared/scripts/job_usage.py

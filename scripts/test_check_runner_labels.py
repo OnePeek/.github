@@ -376,6 +376,53 @@ class Rule1SharedDynamicForm(unittest.TestCase):
         self.assertEqual(lint.check_file(wf, "public", "OnePeek/.github"), [])
 
 
+SHARD = ("${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || inputs.runner == 'shard' && 'onepeek-arm64' || "
+         "'onepeek-arm64-small' }}")
+
+
+class Rule1ShardForm(unittest.TestCase):
+    """T356 (decision 1489): the light form plus `shard` -> onepeek-arm64 (the shards' class), read as the fast class,
+    with or without the public head, only in OnePeek/.github's workflow_call workflows; exactly that text."""
+
+    def test_allowed_alone_and_behind_the_public_head(self):
+        for ro in (SHARD, "${{ " + HEAD + SHARD[4:]):
+            self.assertEqual(lint.classify(ro, "inputs.runner", True), "fast", ro)
+            self.assertEqual(run("public", "OnePeek/.github", "a.yml", reusable(ro)), [], ro)
+
+    def test_keeps_the_fast_limit(self):
+        self.assertEqual(run("public", "OnePeek/.github", "a.yml", reusable(SHARD, "60")), [])
+        errs = run("public", "OnePeek/.github", "a.yml", reusable(SHARD, "61"))
+        self.assertTrue(any("rule 3" in e for e in errs), errs)
+
+    def test_refused_outside_the_shared_workflows(self):
+        private = SHARD.replace("inputs.runner", "vars.RUNNER")
+        for ro in (SHARD, private):
+            self.assertNotEqual(run("private", "OnePeek/onepeek-infra", "c.yml", own(ro)), [], ro)
+        self.assertNotEqual(run("public", "OnePeek/.github", "a.yml", own(SHARD)), [])
+        self.assertNotEqual(run("public", "OnePeek/plugin-owl", "a.yml", reusable(SHARD)), [])
+
+    def test_other_values_or_labels_are_refused(self):
+        body = SHARD[4:-3]
+        bad = {
+            "another value": body.replace("'shard'", "'big'"),
+            "the shard value on demand": body.replace("&& 'onepeek-arm64' ||", "&& 'onepeek-arm64-od' ||"),
+            "the shard value hosted": body.replace("&& 'onepeek-arm64' ||", "&& 'ubuntu-latest' ||"),
+            "a fast default": body.replace("'onepeek-arm64-small'", "'onepeek-arm64'"),
+            "shard before canary": "inputs.runner == 'shard' && 'onepeek-arm64' || inputs.runner == 'canary' && "
+                                   "'onepeek-arm64-canary' || 'onepeek-arm64-small'",
+            "no canary": "inputs.runner == 'shard' && 'onepeek-arm64' || 'onepeek-arm64-small'",
+            "the head twice": HEAD + HEAD + body,
+        }
+        for why, expr in bad.items():
+            errs = run("public", "OnePeek/.github", "a.yml", reusable("${{ " + expr + " }}"))
+            self.assertTrue(any("rule 1" in e or "rule 7" in e for e in errs), (why, errs))
+
+    def test_ready_uses_it(self):
+        wf = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ready.yml"
+        self.assertIn(HEAD + SHARD[4:-3], wf.read_text())
+        self.assertEqual(lint.check_file(wf, "public", "OnePeek/.github"), [])
+
+
 class Rule3Timeouts(unittest.TestCase):
     def test_missing_or_large_timeout_is_refused(self):
         for m, limit in ((FAST_PRIVATE, 60), (STATEFUL_PRIVATE, 150)):

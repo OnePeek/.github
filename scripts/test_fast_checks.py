@@ -362,7 +362,7 @@ class Actions(unittest.TestCase):
 
     def test_every_action_is_composite_with_bash_steps_and_no_secret_context(self):
         names = sorted(p.parent.name for p in ACTIONS.glob("*/action.yml"))
-        self.assertEqual(names, ["contract", "docs", "gitleaks", "no-prerelease-deps", "pins"])
+        self.assertEqual(names, ["contract", "docs", "gitleaks", "local-proof", "no-prerelease-deps", "pins"])
         for path in ACTIONS.glob("*/action.yml"):
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.assertEqual(doc["runs"]["using"], "composite", path)
