@@ -13,6 +13,8 @@ and public repos pay no hosted minutes. The one way to it from a shared workflow
      reads `vars.RUNNER`; every call of a shared or local reusable workflow passes `runner: public-hosted`, or the job
      would wait for a runner that never takes it. A fast job of those workflow_call workflows may use the shared dynamic
      form SHARED_DYNAMIC instead (T99: spot on the caller run's first attempt, on-demand on a re-run), with or without
+     PUBLIC_HEAD in front. The one shard form SHARD_FORM (T356, decision 1489: ready.yml's `runner: shard` runs the
+     summary on the shards' machine class, the default stays small) is read as the fast class, with or without
      PUBLIC_HEAD in front.
   2. Private repos: `runs-on` is one of the forms of section 5.3 (no other labels, no `ghr-*`, no GitHub-hosted label:
      the `github-only` form and .github/workflow-lint/github-only-jobs.yaml are retired); the text `public-hosted`
@@ -71,6 +73,11 @@ DYNAMIC = ("vars.TEST_RUNNER == 'od' && 'onepeek-arm64-od' || vars.TEST_RUNNER =
 # may stand in front. The fast class (its limit).
 SHARED_DYNAMIC = ("inputs.runner == 'canary' && 'onepeek-arm64-canary' || "
                   "github.run_attempt == '1' && 'onepeek-arm64' || 'onepeek-arm64-od'")
+# The shard form (T356, decision 1489): the light form with one more value, `shard`, that picks the shards' class
+# (onepeek-arm64), so a caller can move a light job beside its test shards while the default stays onepeek-arm64-small.
+# Only in OnePeek/.github's workflow_call workflows; read as the fast class (its timeout limit).
+SHARD_FORM = ("inputs.runner == 'canary' && 'onepeek-arm64-canary' || inputs.runner == 'shard' && 'onepeek-arm64' || "
+              "'onepeek-arm64-small'")
 HOSTED = re.compile(r"(?<![\w-])(?:ubuntu|macos|windows)-[\w.-]+")
 STATEFUL = "onepeek-arm64-od"  # the stateful class: one plain label, whatever the runner input says
 LIMITS = {"light": 30, "fast": 60, "arm-build": 60, "stateful": 150}
@@ -193,7 +200,7 @@ def classify(runs_on: object, var: str, allow_public_head: bool = False, allow_r
         expr = expr[len(RELEASE_GUARD):]
     if var == "vars.RUNNER" and expr == DYNAMIC:
         return "fast"
-    if var == "inputs.runner" and allow_public_head and expr == SHARED_DYNAMIC:
+    if var == "inputs.runner" and allow_public_head and expr in (SHARED_DYNAMIC, SHARD_FORM):
         return "fast"
     for cls, form in _forms(var).items():
         if expr == form:

@@ -20,7 +20,7 @@
 #     needs: [fast, tests, build]
 #     uses: <this workflow, pinned to the commit of a v* tag, like every other shared workflow>
 #     with:
-#       runner: ${{ vars.RUNNER || 'github' }}
+#       runner: ${{ vars.RUNNER || 'github' }}   # or shard (T356): the summary runs on the shards' class
 #       needs: ${{ toJSON(needs) }}
 #       skippable: build             # optional: jobs a path filter may skip (space-separated)
 #       warn: e2e-layout             # optional: jobs shown but never blocking (ready.py rule 5)
@@ -43,7 +43,7 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: "onepeek (the default), canary or public-hosted. Callers pass their repository's RUNNER setting, or github; github, onepeek, unset and any other value mean our runner class (F694, 2026-11-15: never GitHub-hosted). public-hosted is for the public repos' own CI only (scripts/check_runner_labels.py). The job's class and this value choose runs-on (ci-runners.md section 5.3)."
+        description: "onepeek (the default), canary, shard or public-hosted. shard (T356, decision 1489) runs the summary on the test shards' (fast) class instead of the small class, so it does not queue for a small machine; set it only where the shards run on that class. Callers pass their repository's RUNNER setting, or github; github, onepeek, unset and any other value mean our runner class (F694, 2026-11-15: never GitHub-hosted). public-hosted is for the public repos' own CI only (scripts/check_runner_labels.py). The job's class and this value choose runs-on (ci-runners.md section 5.3)."
         type: string
         default: onepeek
       needs:
@@ -90,7 +90,7 @@ jobs:
   ready:
     # skip_draft: a draft pull request runs nothing here (the row reads skipped: red to the merge tool, F421).
     if: ${{ !(inputs.skip_draft && github.event.pull_request.draft) }}
-    runs-on: ${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}
+    runs-on: ${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == 'canary' && 'onepeek-arm64-canary' || inputs.runner == 'shard' && 'onepeek-arm64' || 'onepeek-arm64-small' }}
     timeout-minutes: 5
     steps:
       # The caller's workflow files at the run's commit: the summary checks that its job needs every other job.
@@ -186,7 +186,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 1
         env:
-          RUNNER_CLASS: light
+          RUNNER_CLASS: ${{ inputs.runner == 'shard' && 'fast' || 'light' }}  # the class this run is on (T356)
           RUNNER_INPUT: ${{ inputs.runner }}
         run: |
           cat > "$RUNNER_TEMP/job_usage.py" <<'PY'
