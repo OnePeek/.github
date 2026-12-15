@@ -1,14 +1,14 @@
 # Shared: build a deployable image once per tree (T356, CI/CD under 10 min: layer 3, the merge to dev; Contract 4). The
 # steps are release-ecs.yml build-image/build-web's (buildx for ARM64, Trivy with .trivyignore.yaml, Syft SPDX SBOM,
-# cosign sign and attest as OCI 1.1 referrers), in this order, all in one job so nothing hops between build and boot:
+# the signature and attestations as OCI 1.1 referrers), in this order, all in one job so nothing hops between build and boot:
 #   1. build for linux/arm64 and load it on the runner, labelled org.opencontainers.image.revision=<commit> and
 #      info.onepeek.tree=<tree>;
 #   2. Trivy: a critical finding blocks (DP5), waivers only in the caller's .trivyignore.yaml;
 #   3. the caller's smoke script (`smoke-script`) boots that exact image (IMAGE_REF, IMAGE_TREE and IMAGE_COMMIT in its
 #      environment); a red smoke stops here, so nothing unproven is ever pushed;
 #   4. only with `push: true`: push as <registry>/onepeek-<environment>/<image>:tree-<tree sha> (immutable in ECR; a tree
-#      already there is reused, never rebuilt), Syft SBOM, cosign sign, attest the SBOM and a build record (run_id,
-#      workflow, ref, repository, commit, tree), then cosign verify the pushed digest.
+#      already there is reused, never rebuilt), Syft SBOM, sign, attest the SBOM and a build record (run_id,
+#      workflow, ref, repository, commit, tree), then verify the signature of the pushed digest.
 # Until the build role trusted from dev exists (plan T356 S12, an infra apply that waits on a founder release
 # instruction, Q4), callers pass `push: false`: the image is built, scanned and booted, and nothing is pushed or signed.
 # `save: true` uploads the loaded image as artifact `image-<image>` (docker save, one day) for later jobs of the run
