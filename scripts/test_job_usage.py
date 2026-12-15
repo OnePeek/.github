@@ -316,8 +316,10 @@ class Workflows(unittest.TestCase):
             self.assertEqual(step.get("timeout-minutes"), 1, where)
             self.assertNotIn("shell", step, where)
             self.assertEqual(step.get("run"), run, where)
-            self.assertEqual(step.get("env"), {"RUNNER_CLASS": labels.classify(job["runs-on"], "inputs.runner", True),
-                                               "RUNNER_INPUT": "${{ inputs.runner }}"}, where)
+            cls = labels.classify(job["runs-on"], "inputs.runner", True)
+            if labels.SHARD_FORM in str(job["runs-on"]):  # T356: the class follows the input (shard: fast, else light)
+                cls = "${{ inputs.runner == 'shard' && 'fast' || 'light' }}"
+            self.assertEqual(step.get("env"), {"RUNNER_CLASS": cls, "RUNNER_INPUT": "${{ inputs.runner }}"}, where)
             self.assertEqual(sum(1 for s in job["steps"] if s.get("run") == run), 1, where)
         # fast-checks.yml fast joined with decision 180; ready.yml ready (GH-1); depends-on.yml gone (A2b)
         # T210: terraform-checks.yml tests-1..3; T356: reuse-green.yml reuse
