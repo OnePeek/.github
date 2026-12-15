@@ -26,8 +26,16 @@
 #       warn: e2e-layout             # optional: jobs shown but never blocking (ready.py rule 5)
 #       always_block: build tests    # optional: on a Dependabot PR only these block, the rest warn (rule 7)
 #       skip_draft: true             # optional: no run on a draft pull request (see above)
+#       reused: ${{ needs.reuse.outputs.reused }}   # optional (T356): reuse-green.yml's answer
+#       reuse_skippable: tests e2e   # optional (T356): jobs that may pass as skipped only when reused is 'true'
+#       tested_tree: "1"             # optional (T356): gate set version; record this run's tree (artifact tested-tree)
 #       reproduce: |                 # optional: <job>: <command>, shown for a job that did not pass
 #         tests: uv run pytest
+# Reuse (T356, reuse-green.yml): a gate job the caller skips because reuse-green answered reused=true passes as
+# skipped only when `reused` is exactly 'true' and the job is listed in `reuse_skippable` (added to `skippable` for
+# that run alone); with any other `reused` a skipped gate job fails as before. `tested_tree` (a gate set version,
+# [A-Za-z0-9._-]) makes a passing summary upload artifact `tested-tree` (30 days): one line `<tree sha of the
+# checked-out commit, the merge ref on a pull request> <caller workflow file> <version>`, read by reuse-green.yml.
 #   A job may set output `flaky` (tests that passed on their one retry): shown as FLAKY, never blocking (rule 6).
 name: ready
 
@@ -62,6 +70,18 @@ on:
         description: "true: skip this job on a draft pull request (no runner, a skipped row) and check that every caller workflow skipping on a draft re-runs on ready_for_review (ready.py rule 4)."
         type: boolean
         default: false
+      reused:
+        description: "reuse-green.yml's reused output (T356). Exactly 'true' lets the jobs in reuse_skippable pass as skipped."
+        type: string
+        default: ""
+      reuse_skippable:
+        description: "Space-separated job ids (gate jobs) that may pass as skipped only when reused is 'true' (T356)."
+        type: string
+        default: ""
+      tested_tree:
+        description: "Gate set version (T356). Set: a passing summary uploads artifact tested-tree, `<tree> <workflow file> <version>`, for reuse-green.yml."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -114,7 +134,7 @@ jobs:
       - name: Every job passed (the table, job | result | how to reproduce locally)
         env:
           NEEDS: ${{ inputs.needs }}
-          SKIPPABLE: ${{ inputs.skippable }}
+          SKIPPABLE: ${{ inputs.reused == 'true' && format('{0} {1}', inputs.skippable, inputs.reuse_skippable) || inputs.skippable }}
           WARN: ${{ inputs.warn }}
           ALWAYS_BLOCK: ${{ inputs.always_block }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -127,6 +147,34 @@ jobs:
           python3 -m venv "${RUNNER_TEMP}/ready"
           "${RUNNER_TEMP}/ready/bin/pip" install --quiet pyyaml==6.0.3
           "${RUNNER_TEMP}/ready/bin/python" -I _shared/scripts/ready.py
+
+      # T356: the tree this passing run tested, for reuse-green.yml (only when the caller sets tested_tree).
+      - name: Record the tested tree (tested_tree set)
+        if: ${{ inputs.tested_tree != '' }}
+        env:
+          VERSION: ${{ inputs.tested_tree }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          if ! printf '%s' "${VERSION}" | grep -qE '^[A-Za-z0-9._-]{1,40}$'; then
+            echo "::error::tested_tree must be a gate set version ([A-Za-z0-9._-], at most 40 characters)."
+            exit 1
+          fi
+          file="${WORKFLOW_REF#*/*/}"
+          file="${file%%@*}"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          mkdir -p "${RUNNER_TEMP}/tested-tree"
+          printf '%s %s %s\n' "${tree}" "${file}" "${VERSION}" > "${RUNNER_TEMP}/tested-tree/tested-tree.txt"
+          cat "${RUNNER_TEMP}/tested-tree/tested-tree.txt"
+
+      - name: Upload the tested tree (tested_tree set)
+        if: ${{ inputs.tested_tree != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-tree
+          path: ${{ runner.temp }}/tested-tree/tested-tree.txt
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
 
       - name: Job usage (CPU, memory, disk and instance type, as a notice; S0 runner sizes)
         # Measurement only: scripts/job_usage.py verbatim (scripts/test_job_usage.py), never fails or slows the job.
