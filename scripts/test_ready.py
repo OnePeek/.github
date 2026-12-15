@@ -359,8 +359,7 @@ class ReadyWorkflow(unittest.TestCase):
         self.assertEqual(runs_on, "${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == "
                                   "'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}")
         inputs = self.DOC[True]["workflow_call"]["inputs"]
-        self.assertEqual(sorted(inputs), ["always_block", "needs", "reproduce", "reuse_skippable", "reused", "runner",
-                                         "skip_draft", "skippable", "tested_tree", "warn"])
+        self.assertEqual(sorted(inputs), ["always_block", "needs", "reproduce", "runner", "skip_draft", "skippable", "warn"])
         self.assertTrue(inputs["needs"]["required"])
 
     def test_skip_draft_skips_the_job_only_on_a_draft_and_defaults_off(self) -> None:  # DEV-SPEED-1

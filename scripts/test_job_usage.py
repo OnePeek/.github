@@ -319,8 +319,8 @@ class Workflows(unittest.TestCase):
                                                "RUNNER_INPUT": "${{ inputs.runner }}"}, where)
             self.assertEqual(sum(1 for s in job["steps"] if s.get("run") == run), 1, where)
         # fast-checks.yml fast joined with decision 180; ready.yml ready (GH-1); depends-on.yml gone (A2b)
-        # T210: terraform-checks.yml tests-1..3; T356: reuse-green.yml reuse
-        self.assertEqual(len(seen), 15, seen)
+        # T210: terraform-checks.yml tests-1..3
+        self.assertEqual(len(seen), 14, seen)
 
     def test_jobs_not_measured_have_no_step(self):
         for name, job_id, job in self.jobs():
