@@ -147,15 +147,24 @@ class BuildReuse(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn(f"--build-arg RELEASE={COMMIT}", calls)
 
-    def test_extra_images_are_refused_until_their_dockerfile_location_exists(self):
-        # delivery-pipelines §16: the sandbox image waits for document parsing; extra-images stays empty until then.
-        for extra in ("sandbox", "sandbox, other"):
+    def test_an_unknown_extra_image_is_refused(self):
+        # delivery-pipelines §16: only the sandbox image has a Dockerfile location among the extra images.
+        for extra in ("other", "sandbox, other"):
             out, calls, _ = run_step(self.script, aws_stub(IN_ECR), {"EXTRA": extra})
             self.assertEqual(out.returncode, 1, extra)
-            self.assertIn("No Dockerfile location is defined for the extra images", out.stdout)
-            self.assertNotIn("aws ", calls)
+            self.assertIn("No Dockerfile location is defined for the extra image 'other'", out.stdout)
         for extra in ("", " ", ","):
             self.assertEqual(run_step(self.script, aws_stub(IN_ECR), {"EXTRA": extra})[0].returncode, 0, repr(extra))
+
+    def test_the_sandbox_image_is_built_from_sandbox_parse_at_target_lambda(self):
+        # T91: one sandbox image, sandbox/parse at Dockerfile target lambda, pushed to <name>/sandbox.
+        out, calls, _ = run_step(self.script, aws_stub(NOT_IN_ECR), {"EXTRA": "sandbox"}, files={"meta.json": BUILT})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        builds = [line for line in calls.splitlines() if "docker buildx build" in line]
+        self.assertEqual(len(builds), 2, calls)
+        self.assertTrue(builds[1].endswith(" sandbox/parse"), builds[1])
+        self.assertIn("--target lambda", builds[1])
+        self.assertIn("/sandbox:", builds[1])
 
     def test_any_other_ecr_answer_stops(self):
         out, calls, _ = run_step(self.script, aws_stub('echo "AccessDeniedException" >&2; exit 254'))
@@ -621,7 +630,10 @@ class Rolling(unittest.TestCase):
         rec = json.loads(out.keys[L.BACKEND])
         self.assertEqual(rec["phase"], "rolling")
         self.assertEqual(rec["previous"], {"api": L.PREV["api"], "worker": L.PREV["api"]})
-        self.assertEqual(rec["previous_lambda"], {"onepeek-preprod-sandbox-parse": "3", "onepeek-preprod-sandbox-fetch": "3"})
+        # T91: the functions the caller names (sandbox-functions, default parse; Fetch is not built).
+        self.assertEqual(rec["previous_lambda"], {"onepeek-preprod-sandbox-parse": "3"})
+        both = json.loads(self.previous(SANDBOX_FUNCTIONS="parse fetch").keys[L.BACKEND])["previous_lambda"]
+        self.assertEqual(both, {"onepeek-preprod-sandbox-parse": "3", "onepeek-preprod-sandbox-fetch": "3"})
         self.assertIn('previous={"api": ', out.output)
 
     def test_a_lost_key_writes_no_previous_so_verify_never_rolls_back(self):
