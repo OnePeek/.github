@@ -3460,7 +3460,11 @@ jobs:
               for fn in os.environ.get("SANDBOX_FUNCTIONS", "parse").split():
                   name = os.environ["NAME"] + "-sandbox-" + fn
                   # Not created yet (the first switch-on, T91: infra creates it from the image this release pushes): nothing to put back.
-                  if subprocess.run(["aws", "lambda", "get-alias", "--function-name", name, "--name", "live"], capture_output=True, text=True).returncode != 0:
+                  # Only a missing function or alias is skipped; any other error (a denied read) stops the release.
+                  alias = subprocess.run(["aws", "lambda", "get-alias", "--function-name", name, "--name", "live"], capture_output=True, text=True)
+                  if alias.returncode != 0:
+                      if "ResourceNotFoundException" not in alias.stderr:
+                          raise SystemExit(alias.stderr)
                       print("No live alias on " + name + " yet; nothing to record for the put-back.")
                       continue
                   # The newest published version is the one live points to before this release (the rollback's -2 after it publishes).
@@ -3710,7 +3714,9 @@ jobs:
           for fn in ${SANDBOX_FUNCTIONS}; do
             # The first switch-on (T91): the function does not exist until infra creates it from the image this release
             # pushed; the next release moves it.
-            if ! aws lambda get-alias --function-name "${NAME}-sandbox-${fn}" --name live >/dev/null 2>&1; then
+            # Only a missing function or alias is skipped; any other error (a denied read) fails the step.
+            if ! err=$(aws lambda get-alias --function-name "${NAME}-sandbox-${fn}" --name live 2>&1 >/dev/null); then
+              if ! echo "${err}" | grep -q ResourceNotFoundException; then echo "${err}" >&2; exit 1; fi
               echo "::notice::${NAME}-sandbox-${fn} has no live alias yet: skipped (infra creates it from ${SANDBOX_REF})."
               continue
             fi
