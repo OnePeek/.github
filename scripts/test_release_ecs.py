@@ -28,6 +28,23 @@ def step(job: str, name: str) -> str:
     return next(s["run"] for s in RELEASE["jobs"][job]["steps"] if s.get("name", "").startswith(name))
 
 
+def step_of(job: str, name: str) -> dict:
+    return next(s for s in RELEASE["jobs"][job]["steps"] if s.get("name", "").startswith(name))
+
+
+def step_condition(expr: str, ok: bool, inputs: dict, outcomes: dict, outputs: dict | None = None) -> bool:
+    """A step's `if` evaluated the way Actions does: ok is the job's status so far, outcomes the earlier steps'."""
+    e = expr.strip()
+    e = e[3:-2] if e.startswith("${{") else e
+    e = re.sub(r"steps\.([\w-]+)\.outcome", lambda m: repr(outcomes.get(m.group(1), "skipped")), e)
+    e = re.sub(r"needs\.([\w-]+)\.outputs\.([\w-]+)", lambda m: repr((outputs or {}).get(m.group(2), "")), e)
+    e = re.sub(r"inputs\.([\w-]+)", lambda m: repr(inputs[m.group(1)]), e)
+    e = e.replace("success()", repr(ok)).replace("always()", "True").replace("!cancelled()", "True")
+    e = e.replace("&&", " and ").replace("||", " or ")
+    e = re.sub(r"!(?!=)", " not ", e)
+    return bool(eval(e, {"__builtins__": {}}))  # noqa: S307  (the workflow's own expressions, in a test)
+
+
 def needs_of(job: str) -> list[str]:
     n = RELEASE["jobs"][job].get("needs", [])
     return [n] if isinstance(n, str) else n
@@ -103,64 +120,6 @@ STABLE_FN = re.search(r"# --- stable-wait begin[^\n]*\n.*?# --- stable-wait end 
 
 
 IN_ECR = f"echo {DIGEST}"
-NOT_IN_ECR = 'echo "An error occurred (ImageNotFoundException)" >&2; exit 254'
-BUILT = '{"containerimage.digest": "sha256:' + "b" * 64 + '"}'
-
-
-class BuildReuse(unittest.TestCase):
-    """Playbook §5.2: the preprod image is keyed on the commit; a re-run of the same commit reuses its image."""
-    script = step("build-image", "Build for ARM64")
-
-    def test_this_commits_image_is_looked_up_by_sha_12_and_reused_without_a_build(self):
-        out, calls, output = run_step(self.script, aws_stub(IN_ECR))
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn(f"--image-ids imageTag={COMMIT}", calls)
-        self.assertNotIn("imageTag=v", calls)
-        self.assertNotIn("docker buildx", calls)
-        self.assertIn(f"digest={DIGEST}", output)
-
-    def test_a_second_merge_with_the_same_version_still_builds(self):
-        # Two merges in a row without a version bump (playbook §5.2): the version plays no part in the lookup.
-        out, calls, output = run_step(self.script, aws_stub(NOT_IN_ECR, digest="sha256:" + "c" * 64, commit="sha-" + "0" * 12), files={"meta.json": BUILT})
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("docker buildx build", calls)
-        self.assertIn("sha256:" + "b" * 64, output)
-        self.assertNotIn("version bump", out.stdout + out.stderr)
-
-    def test_an_unrecorded_image_of_this_commit_is_reused_not_refused(self):
-        out, calls, output = run_step(self.script, aws_stub(IN_ECR, digest="sha256:" + "c" * 64, commit="none"))
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertNotIn("docker buildx", calls)
-        self.assertIn(f"digest={DIGEST}", output)
-
-    def test_only_the_commit_tag_is_pushed_and_the_version_is_metadata(self):
-        out, calls, _ = run_step(self.script, aws_stub(NOT_IN_ECR), files={"meta.json": BUILT})
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        build = next(line for line in calls.splitlines() if "docker buildx build" in line)
-        self.assertEqual(re.findall(r"--tag (\S+)", build), [f"111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/backend:{COMMIT}"])
-        self.assertIn(f"org.opencontainers.image.version=1.2.3+{COMMIT}", build)
-        self.assertIn(f"VERSION=1.2.3+{COMMIT}", build)
-        self.assertIn("ONEPEEK_COMMIT=" + "f" * 40, build)
-
-    def test_the_web_image_is_built_with_release_sha_12(self):
-        out, calls, _ = run_step(self.script, aws_stub(NOT_IN_ECR), {"IMAGE": "web", "MAIN": "web"}, files={"meta.json": BUILT})
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn(f"--build-arg RELEASE={COMMIT}", calls)
-
-    def test_extra_images_are_refused_until_their_dockerfile_location_exists(self):
-        # delivery-pipelines §16: the sandbox image waits for document parsing; extra-images stays empty until then.
-        for extra in ("sandbox", "sandbox, other"):
-            out, calls, _ = run_step(self.script, aws_stub(IN_ECR), {"EXTRA": extra})
-            self.assertEqual(out.returncode, 1, extra)
-            self.assertIn("No Dockerfile location is defined for the extra images", out.stdout)
-            self.assertNotIn("aws ", calls)
-        for extra in ("", " ", ","):
-            self.assertEqual(run_step(self.script, aws_stub(IN_ECR), {"EXTRA": extra})[0].returncode, 0, repr(extra))
-
-    def test_any_other_ecr_answer_stops(self):
-        out, calls, _ = run_step(self.script, aws_stub('echo "AccessDeniedException" >&2; exit 254'))
-        self.assertEqual(out.returncode, 1)
-        self.assertNotIn("docker buildx", calls)
 
 
 TAG_TEXT = (WORKFLOWS / "release-tag.yml").read_text(encoding="utf-8")
@@ -243,7 +202,7 @@ class Version(unittest.TestCase):
 class Tag(unittest.TestCase):
     """REL-AUTOTAG: v<version> on the released commit after a successful release only; idempotent; never moved."""
 
-    script = step("tag", "Tag the released commit")
+    script = step("finish", "Tag the released commit")
     SHA = "f" * 40
 
     def tag(self, gh: str, version: str = "0.2.0"):
@@ -288,167 +247,41 @@ class Tag(unittest.TestCase):
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("note=the GitHub API refused to create v0.2.0", output)
 
-    def test_notify_gets_the_tag_result_and_note(self):
-        env = RELEASE["jobs"]["notify"]["steps"][-1]["env"]
-        self.assertEqual(env["TAG"], "${{ needs.tag.result }}")
-        self.assertEqual(env["TAG_NOTE"], "${{ needs.tag.outputs.note }}")
-        self.assertEqual(RELEASE["jobs"]["tag"]["outputs"], {"note": "${{ steps.tag.outputs.note }}"})
+    def test_notify_gets_the_tag_outcome_and_note(self):
+        env = step_of("finish", "One release notice to Slack")["env"]
+        self.assertEqual(env["TAG"], "${{ steps.tag.outcome }}")
+        self.assertEqual(env["TAG_NOTE"], "${{ steps.tag.outputs.note }}")
+        self.assertEqual(step_of("finish", "Tag the released commit")["id"], "tag")
 
-    def test_it_runs_after_a_successful_release_only_and_holds_contents_write_alone(self):
-        job = RELEASE["jobs"]["tag"]
-        self.assertEqual(needs_of("tag"), ["prepare", "finish"])
-        for part in ("!cancelled()", "!inputs.dry-run", "needs.finish.result == 'success'", "needs.finish.outputs.watch == 'success'",
-                     "needs.finish.outputs.rollback != 'success'"):  # fmt: skip
-            self.assertIn(part, job["if"])
-        self.assertNotIn("always()", job["if"])
-        self.assertEqual(job["permissions"], {"contents": "write"})
+    def test_it_runs_after_a_clean_watch_only_and_finish_alone_holds_contents_write(self):
+        # T356: the tag is a finish step (no job of its own, no runner hop); finish is the only job with contents: write.
+        tag = step_of("finish", "Tag the released commit")
+        for part in ("success()", "!inputs.dry-run", "steps.watch.outcome == 'success'", "steps.rollback.outcome != 'success'"):
+            self.assertIn(part, tag["if"])
+        self.assertNotIn("always()", tag["if"])
+        self.assertNotIn("continue-on-error", tag)
+        self.assertEqual(tag["env"]["VERSION"], "${{ needs.prepare.outputs.version }}")
         for name, other in RELEASE["jobs"].items():
-            self.assertEqual((other.get("permissions") or {}).get("contents") == "write", name == "tag", name)
-        self.assertNotIn("continue-on-error", str(job))
-        self.assertIn("tag", needs_of("notify"))
+            self.assertEqual((other.get("permissions") or {}).get("contents") == "write", name == "finish", name)
+        self.assertNotIn("tag", RELEASE["jobs"])
+        steps = [s.get("name", "") for s in RELEASE["jobs"]["finish"]["steps"]]
+        self.assertLess(steps.index(tag["name"]), steps.index("One release notice to Slack"))
 
-    def test_it_never_runs_after_a_failed_or_rolled_back_finish(self):
-        ran = lambda **o: JobGraph._simulate("web", False, False, finish=o.get("finish", "success"), outputs=o.get("outputs"))
-        self.assertIn("tag", ran())
-        self.assertNotIn("tag", ran(outputs={"watch": "failure", "rollback": "success"}))
-        self.assertNotIn("tag", ran(outputs={"watch": "success", "rollback": "success"}))
-        self.assertNotIn("tag", ran(finish="failure"))
-        self.assertNotIn("tag", JobGraph._simulate("backend", True, True))  # a dry run
+    def test_it_never_runs_after_a_failed_or_rolled_back_release(self):
+        cond = step_of("finish", "Tag the released commit")["if"]
 
-
-class SignOnce(unittest.TestCase):
-    script = step("build-image", "Syft SPDX SBOM")
-
-    def signing(self, aws):
-        script = re.sub(r"^.*(curl|grep |tar -xzf|\./syft).*$", "", self.script, flags=re.M)
-        return run_step(script, aws, {"SIGNING_KEY": "k", "RUNNER_ARCH": "X64"}, {"digest-backend.txt": f"backend={DIGEST}\n", "sbom.spdx.json": "{}"})
-
-    def test_a_reused_image_is_not_signed_again(self):
-        out, calls, _ = self.signing(aws_stub(IN_ECR))
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertNotIn("cosign sign", calls)
-
-    def test_a_new_image_is_signed_and_attested(self):
-        out, calls, _ = self.signing(aws_stub(IN_ECR, digest="sha256:" + "c" * 64))
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("cosign sign", calls)
-        self.assertIn("cosign attest", calls)
-
-    def test_an_image_recorded_for_another_commit_is_signed(self):
-        out, calls, _ = self.signing(aws_stub(IN_ECR, commit="sha-" + "0" * 12))
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("cosign sign", calls)
-
-    def test_the_record_is_digest_and_commit_never_version(self):
-        out, calls, _ = self.signing(aws_stub(IN_ECR, digest="sha256:" + "c" * 64))
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn(f"put-parameter --name /onepeek/preprod/release/backend/digest --type String --overwrite --value {DIGEST}", calls)
-        self.assertIn(f"put-parameter --name /onepeek/preprod/release/backend/commit --type String --overwrite --value {COMMIT}", calls)
-        self.assertNotIn("release/backend/version", calls)
-
-
-class CosignArguments(unittest.TestCase):
-    """cosign v2.6.5: signatures are OCI 1.1 referrers via sign --registry-referrers-mode=oci-1-1, read by verify --experimental-oci11;
-    attest has no --registry-referrers-mode and stores its referrer with --new-bundle-format (delivery-pipelines §4 row 4, §5)."""
-
-    SIGN = "cosign sign --yes --tlog-upload=false --registry-referrers-mode=oci-1-1 --key k "
-    ATTEST = "cosign attest --yes --tlog-upload=false --new-bundle-format --type spdxjson --predicate sbom.spdx.json --key k "
-    VERIFY = "cosign verify --experimental-oci11 --insecure-ignore-tlog=true --key "
-
-    def cosign_lines(self):
-        """Every cosign command in the shared workflows, with backslash continuations joined."""
-        lines = []
-        for f in sorted(WORKFLOWS.glob("*.yml")):
-            joined = re.sub(r"\\\n\s*", "", f.read_text(encoding="utf-8"))
-            lines += [(f.name, m.group(0)) for m in re.finditer(r"\bcosign (sign|attest|verify|verify-attestation|copy)\b[^\n]*", joined)]
-        return lines
-
-    def test_signing_runs_the_exact_sign_and_attest_arguments(self):
-        out, calls, _ = SignOnce().signing(aws_stub(IN_ECR, digest="sha256:" + "c" * 64))
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        cosign = [c for c in calls.splitlines() if c.startswith("cosign ")]
-        self.assertEqual(len(cosign), 2, cosign)
-        self.assertTrue(cosign[0].startswith(self.SIGN), cosign[0])
-        self.assertTrue(cosign[1].startswith(self.ATTEST), cosign[1])
-        self.assertEqual(cosign[0].removeprefix(self.SIGN), cosign[1].removeprefix(self.ATTEST), "sign and attest the same digest")
-        self.assertRegex(cosign[0].removeprefix(self.SIGN), r"^\S+@sha256:[0-9a-f]{64}$")
-
-    def test_every_signer_writes_referrers_and_every_verifier_reads_them(self):
-        lines = self.cosign_lines()
-        kinds = {line.split()[1] for _, line in lines}
-        self.assertEqual(kinds, {"sign", "attest", "verify"}, lines)
-        for name, line in lines:
-            with self.subTest(file=name, line=line):
-                if line.startswith("cosign sign "):
-                    self.assertIn("--registry-referrers-mode=oci-1-1", line.split())
-                    self.assertIn("--tlog-upload=false", line.split())
-                elif line.startswith("cosign attest "):
-                    self.assertIn("--new-bundle-format", line.split())
-                    self.assertIn("--tlog-upload=false", line.split())
-                    self.assertFalse(any(a.startswith("--registry-referrers-mode") for a in line.split()), "attest has no such flag in cosign v2.6.5")
-                else:
-                    self.assertTrue(line.startswith(self.VERIFY), line)
-
-    def test_the_referrers_mode_has_its_experimental_switch(self):
-        self.assertEqual(RELEASE["env"]["COSIGN_EXPERIMENTAL"], "1")
-
-    def test_every_job_installs_the_same_cosign(self):
-        for name in ("release-ecs.yml", "operate.yml"):
-            with self.subTest(file=name):
-                releases = set(re.findall(r"cosign-release: (\S+)", (WORKFLOWS / name).read_text(encoding="utf-8")))
-                self.assertEqual(releases, {"v2.6.5"})
-
-
-class RecordDigest(unittest.TestCase):
-    script = step("build-image", "Read the recorded digests")
-
-    def read(self, commit: str, dry: str = "false"):
-        return run_step(self.script, aws_stub(IN_ECR, commit=commit), {"IMAGES": '["backend"]', "MAIN_IMAGE": "backend", "SIGNING_KEY": "k", "RELEASE_COMMIT": COMMIT, "DRY_RUN": dry})
-
-    def test_this_commits_record_is_verified_and_passed_on(self):
-        out, calls, output = self.read(COMMIT)
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("cosign verify", calls)
-        self.assertIn(f"commit={COMMIT}", output)
-        # The main image's digest and reference, for db-bootstrap, the deploy job's renders and the smoke digest check.
-        self.assertIn(f"digest={DIGEST}\n", output)
-        self.assertIn(f"image-ref=111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/backend@{DIGEST}\n", output)
-
-    def test_a_record_of_another_commit_refuses(self):
-        out, _, _ = self.read("sha-" + "0" * 12)
-        self.assertEqual(out.returncode, 1)
-        self.assertIn("SSM records commit", out.stdout)
-
-    def test_a_dry_run_uses_the_recorded_commit(self):
-        out, _, output = self.read("sha-" + "0" * 12, dry="true")
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("commit=sha-" + "0" * 12, output)
+        def runs(ok=True, watch="success", rollback="skipped", dry=False):
+            return step_condition(cond, ok, {"dry-run": dry}, {"watch": watch, "rollback": rollback})
+        self.assertTrue(runs())
+        self.assertFalse(runs(watch="failure", rollback="success"))
+        self.assertFalse(runs(rollback="success"))
+        self.assertFalse(runs(ok=False))
+        self.assertFalse(runs(watch="skipped", dry=True))
 
 
 class ArchitectureAwareTools(unittest.TestCase):
     """ci-runners.md section 5.3: tool downloads follow runner.arch, both SHA-256 values pinned; QEMU only off ARM64."""
     text = (WORKFLOWS / "release-ecs.yml").read_text(encoding="utf-8")
-
-    def test_syft_has_both_pinned_checksums_and_no_downloaded_checksum_file(self):
-        self.assertIn("syft_${VERSION}_linux_${asset}.tar.gz", self.text)
-        self.assertIn("SYFT_VERSION: 1.55.0", self.text)
-        for sha in ("bb65249542db5fedeeb4d3f9b018b75e7264dbfbbb10486f044581a92f90490d",
-                    "929bd163db2d7cd2255d3bcb8967208079813d7b46b0c952f7b794d8e2c7d304"):
-            self.assertIn(sha, self.text)
-        self.assertNotIn("syft.checksums", self.text)
-
-    def test_syft_asset_follows_the_architecture_and_unknown_stops(self):
-        script = step("build-image", "Install syft")
-        files = {}
-        for arch, asset, rc in (("X64", "linux_amd64", 0), ("ARM64", "linux_arm64", 0), ("RISCV", "", 1)):
-            # A stub curl writes the archive (-o <file>), and a stub sha256sum accepts it: this test is about the asset name.
-            stubs = {"curl": 'while [ $# -gt 1 ]; do if [ "$1" = -o ]; then : > "$2"; fi; shift; done'}
-            out, calls, _ = run_step(script, aws_stub(IN_ECR), {"RUNNER_ARCH": arch, "VERSION": "1.55.0", "SHA256_A": "a", "SHA256_B": "b", "RUNNER_TEMP": tempfile.mkdtemp()}, files, stubs)
-            self.assertEqual(out.returncode, rc, (arch, out.stdout, out.stderr))
-            if asset:
-                self.assertIn(asset, calls)
-            else:
-                self.assertNotIn("curl", calls)
 
     def test_qemu_runs_only_off_arm64(self):
         for name in ("release-ecs.yml", "deploy-ecs.yml"):
@@ -477,9 +310,13 @@ class DbBootstrap(unittest.TestCase):
 
     def test_it_calls_infras_reusable_workflow_on_release_with_the_signed_digest(self):
         self.assertEqual(self.job["uses"], "OnePeek/onepeek-infra/.github/workflows/db-bootstrap.yml@release")
-        self.assertEqual(self.job["with"]["digest"], "${{ needs.build-image.outputs.digest || needs.build-web.outputs.digest }}")
-        self.assertEqual(RELEASE["jobs"]["build-image"]["outputs"]["digest"], "${{ steps.record.outputs.digest }}")
-        self.assertEqual(self.job["needs"], ["prepare", "build-image", "build-web"])
+        # T356: the found image's digest (prepare) or the fallback build's (build); the image's own commit as version.
+        self.assertEqual(self.job["with"]["digest"], "${{ needs.prepare.outputs.digest || needs.build.outputs.digest }}")
+        self.assertEqual(self.job["with"]["version"], "${{ needs.prepare.outputs.image-commit }}")
+        self.assertEqual(RELEASE["jobs"]["prepare"]["outputs"]["digest"], "${{ steps.image.outputs.digest }}")
+        self.assertEqual(self.job["needs"], ["prepare", "build"])
+        self.assertIn("(needs.prepare.outputs.found == 'true' || needs.build.result == 'success')", self.job["if"])
+        self.assertIn("!cancelled()", self.job["if"])  # build is skipped on the found-image path
         self.assertEqual(self.job["with"]["role-to-assume"], "${{ inputs.db-bootstrap-role }}")
 
     def test_secrets_and_permissions_are_explicit(self):
@@ -498,52 +335,14 @@ class DbBootstrap(unittest.TestCase):
         self.assertIn("(!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success')", deploy["if"])
         self.assertIn("!contains(needs.*.result, 'failure')", deploy["if"])
 
-    def test_it_is_the_only_job_that_is_not_a_job_of_ours(self):
-        # A reusable-workflow call under its own role cannot be a step, so it stays a job (foundation-reset W2.1).
-        self.assertEqual({n for n, j in RELEASE["jobs"].items() if "uses" in j}, {"db-bootstrap"})
+    def test_it_and_the_fallback_build_are_the_only_jobs_that_are_not_jobs_of_ours(self):
+        # A reusable-workflow call under its own role cannot be a step, so it stays a job (foundation-reset W2.1); the
+        # fallback build is the shared build-image.yml (T356 S7), pinned to a commit.
+        self.assertEqual({n for n, j in RELEASE["jobs"].items() if "uses" in j}, {"db-bootstrap", "build"})
+        self.assertRegex(RELEASE["jobs"]["build"]["uses"], r"^OnePeek/\.github/\.github/workflows/build-image\.yml@[0-9a-f]{40}$")
 
     def test_it_never_runs_in_a_dry_run(self):
         self.assertIn("!inputs.dry-run", self.job["if"])
-
-
-class PackageRead(unittest.TestCase):
-    """Least privilege: only the web build's token reads packages, and only the web image gets the npm_token secret."""
-    jobs = RELEASE["jobs"]
-    push = next(s for s in RELEASE["jobs"]["build-web"]["steps"] if s.get("name", "").startswith("Build for ARM64"))
-
-    def test_only_build_web_has_packages_read_and_it_runs_only_for_web(self):
-        reads = {n for n, j in self.jobs.items() if (j.get("permissions") or {}).get("packages") == "read"}
-        self.assertEqual(reads, {"build-web"})
-        self.assertEqual(self.jobs["build-web"]["permissions"], {"contents": "read", "id-token": "write", "packages": "read"})
-        self.assertEqual(self.jobs["build-image"]["permissions"], {"contents": "read", "id-token": "write"})
-        self.assertIn("inputs.image == 'web'", self.jobs["build-web"]["if"])
-        self.assertIn("inputs.image != 'web'", self.jobs["build-image"]["if"])
-        self.assertEqual(self.jobs["build-web"]["steps"], self.jobs["build-image"]["steps"])  # one set of steps
-
-    def test_the_npm_token_is_the_run_token_for_the_web_image_only(self):
-        self.assertEqual(self.push["env"]["NPM_TOKEN"], "${{ inputs.image == 'web' && github.token || '' }}")
-
-    def test_the_backend_build_gets_no_npm_secret(self):
-        out, calls, _ = run_step(self.push["run"], aws_stub(NOT_IN_ECR), {"NPM_TOKEN": ""}, files={"meta.json": BUILT})
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertNotIn("npm_token", calls)
-        out, calls, _ = run_step(self.push["run"], aws_stub(NOT_IN_ECR), {"IMAGE": "web", "MAIN": "web", "NPM_TOKEN": "t"}, files={"meta.json": BUILT})
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("--secret id=npm_token,env=NPM_TOKEN", calls)
-
-    def test_the_two_build_jobs_are_exclusive_and_later_jobs_need_one_to_succeed(self):
-        # No join job: each later job needs both and requires one of them to have succeeded (a failed, cancelled or
-        # doubly skipped build stops the release there).
-        self.assertNotIn("build", self.jobs)
-        self.assertEqual(self.jobs["build-web"]["outputs"], self.jobs["build-image"]["outputs"])
-        for job in ("db-bootstrap", "deploy"):
-            self.assertEqual(needs_of(job)[1:3], ["build-image", "build-web"], job)
-            self.assertIn("(needs.build-image.result == 'success' || needs.build-web.result == 'success')", self.jobs[job]["if"], job)
-        self.assertTrue({"build-image", "build-web", "deploy"} <= set(needs_of("finish")))
-
-    def test_npm_read_token_is_ignored_and_optional(self):
-        self.assertFalse(RELEASE[True]["workflow_call"]["secrets"]["NPM_READ_TOKEN"]["required"])
-        self.assertNotIn("secrets.NPM_READ_TOKEN", TEXT)
 
 
 import test_release_lock as L  # noqa: E402  (the fake S3 and ECS of the release-lock tests)
@@ -728,8 +527,15 @@ class RenderFunction(unittest.TestCase):
             self.assertEqual(st["env"]["VERSION"], "", st["name"])
             self.assertNotIn("COMMIT", st["env"], st["name"])  # the job's, the one the build recorded
             self.assertNotIn("IMAGE_REF", st["env"], st["name"])
-        self.assertEqual(deploy["env"]["COMMIT"], "${{ needs.build-image.outputs.commit || needs.build-web.outputs.commit }}")
-        self.assertEqual(deploy["env"]["IMAGE_REF"], "${{ needs.build-image.outputs.image-ref || needs.build-web.outputs.image-ref }}")
+        # T356: COMMIT is the release commit; IMAGE_COMMIT (the commit the image was built from) is for the promote
+        # check and the web-assets folder only; the image is the found one (prepare) or the fallback build's.
+        self.assertEqual(deploy["env"]["COMMIT"], "${{ needs.prepare.outputs.commit }}")
+        self.assertEqual(deploy["env"]["IMAGE_COMMIT"], "${{ needs.prepare.outputs.image-commit }}")
+        self.assertEqual(deploy["env"]["IMAGE_REF"], "${{ needs.prepare.outputs.image-ref || needs.build.outputs.image-ref }}")
+        self.assertEqual(deploy["env"]["DIGESTS"], "${{ format('{{\"{0}\":\"{1}\"}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest) }}")
+        users = [st.get("name") or st.get("uses") for st in deploy["steps"] if "IMAGE_COMMIT" in str(st.get("run", ""))]
+        self.assertEqual(len(users), 2, users)
+        self.assertTrue(users[0].startswith("Promote the image") and users[1].startswith("Copy /app/dist/assets"), users)
 
     def test_a_null_empty_or_missing_image_is_filled(self):
         for container in ({"name": "api", "image": None}, {"name": "api", "image": ""}, {"name": "api"}):
@@ -1516,12 +1322,17 @@ class WatchShell(unittest.TestCase):
 
 
 class Assets(unittest.TestCase):
-    def test_the_folder_is_sha_12(self):
+    def test_the_folder_is_the_images_own_sha_12(self):
+        # T356: a found image was built from a dev commit, whose sha-<12> the web bundle baked in (RELEASE), so the
+        # folder is the image's commit, not the release commit.
+        image_commit = "sha-" + "1" * 12
         aws = """case "$*" in *list-objects-v2*--prefix*) echo None;; esac"""
-        out, calls, _ = run_step(step("deploy", "Copy /app/dist/assets"), aws, {"IMAGE_REF": REF, "REGISTRY": "r", "DRY_RUN": "false"})
+        out, calls, _ = run_step(step("deploy", "Copy /app/dist/assets"), aws, {"IMAGE_REF": REF, "REGISTRY": "r", "DRY_RUN": "false",
+                                                                               "IMAGE_COMMIT": image_commit})  # fmt: skip
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn(f"--prefix {COMMIT}/", calls)
-        self.assertIn(f"s3 sync ./assets-out s3://onepeek-preprod-web-assets/{COMMIT}/", calls)
+        self.assertIn(f"--prefix {image_commit}/", calls)
+        self.assertIn(f"s3 sync ./assets-out s3://onepeek-preprod-web-assets/{image_commit}/", calls)
+        self.assertNotIn(COMMIT, calls)
 
 
 class RollbackIssue(unittest.TestCase):
@@ -1580,13 +1391,15 @@ class Notify(unittest.TestCase):
         self.assertEqual(RELEASE["jobs"]["finish"]["outputs"], {"watch": "${{ steps.watch.outcome }}", "rollback": "${{ steps.rollback.outcome }}",
                                                           "ready": "${{ steps.ready.outcome }}"})  # ready: the Slack notice (W1-SLACK-GH)
         # issues: write for the put-back's issue (playbook §5.4a "Rollback on cancel").
-        self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write", "deployments": "write", "issues": "write"})
+        # T356: the API client publish (packages: write) and the tag (contents: write) are finish steps now.
+        self.assertEqual(job["permissions"], {"contents": "write", "id-token": "write", "deployments": "write", "issues": "write",
+                                              "packages": "write", "actions": "read"})
 
 
 class ApiClient(unittest.TestCase):
     def test_the_release_publishes_the_stable_version_under_latest(self):
         # T112: until launch the release is the promotion (UC-DEL-001 row 11).
-        script = step("api-client", "Publish the stable version under latest")
+        script = step("finish", "API client. Publish the stable version under latest")
         npm = 'case "$*" in *"pkg get name"*) echo \'"@onepeek/api-client"\';; *view*) exit 1;; esac'
         out, calls, _ = run_step(script, "", {"VERSION": "1.2.3", "GITHUB_SHA": "abcdef1234567890"}, extra_stubs={"npm": npm, "pnpm": ""})
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -1596,7 +1409,7 @@ class ApiClient(unittest.TestCase):
         self.assertNotIn("-dev.", calls)
 
     def test_an_already_published_version_is_a_no_op(self):
-        script = step("api-client", "Publish the stable version under latest")
+        script = step("finish", "API client. Publish the stable version under latest")
         npm = 'case "$*" in *"pkg get name"*) echo \'"@onepeek/api-client"\';; *view*) echo 1.2.3;; esac'
         out, calls, _ = run_step(script, "", {"VERSION": "1.2.3", "GITHUB_SHA": "abcdef1234567890"}, extra_stubs={"npm": npm, "pnpm": ""})
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -1604,22 +1417,29 @@ class ApiClient(unittest.TestCase):
         self.assertNotIn("pnpm publish", calls)
 
     def test_a_version_that_is_not_x_y_z_publishes_nothing(self):
-        script = step("api-client", "Publish the stable version under latest")
+        script = step("finish", "API client. Publish the stable version under latest")
         npm = 'case "$*" in *"pkg get name"*) echo \'"@onepeek/api-client"\';; *view*) exit 1;; esac'
         out, calls, _ = run_step(script, "", {"VERSION": "1.2.3-rc.1", "GITHUB_SHA": "abcdef1234567890"}, extra_stubs={"npm": npm, "pnpm": ""})
         self.assertNotEqual(out.returncode, 0)
         self.assertNotIn("pnpm publish", calls)
 
-    def test_it_is_its_own_job_after_finish_for_a_clean_backend_watch_only(self):
-        job = RELEASE["jobs"]["api-client"]
-        self.assertEqual(needs_of("api-client"), ["prepare", "finish"])
-        for part in ("!cancelled()", "!inputs.dry-run", "inputs.image == 'backend'", "needs.finish.result == 'success'",
-                     "needs.finish.outputs.watch == 'success'", "needs.finish.outputs.rollback != 'success'"):
-            self.assertIn(part, job["if"])
-        self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
-        self.assertEqual(job["defaults"]["run"]["working-directory"], "clients/typescript")
-        # Nothing of the publish is left in finish, which has no packages scope.
-        self.assertFalse([s for s in RELEASE["jobs"]["finish"]["steps"] if "pnpm" in str(s)])
+    def test_its_steps_run_in_finish_for_a_clean_backend_watch_only(self):
+        # T356: folded into finish (no job, no runner hop); the steps run only after a clean watch with no put-back.
+        steps = [s for s in RELEASE["jobs"]["finish"]["steps"] if "clients/typescript" in str(s)]
+        self.assertEqual(len(steps), 4)  # pnpm, node, build, publish
+        for st in steps:
+            for part in ("success()", "!inputs.dry-run", "inputs.image == 'backend'", "steps.watch.outcome == 'success'",
+                         "steps.rollback.outcome != 'success'"):
+                self.assertIn(part, st["if"])
+            self.assertNotIn("always()", st["if"])
+            self.assertTrue(step_condition(st["if"], True, {"dry-run": False, "image": "backend"}, {"watch": "success"}))
+            self.assertFalse(step_condition(st["if"], True, {"dry-run": False, "image": "web"}, {"watch": "success"}))
+            self.assertFalse(step_condition(st["if"], True, {"dry-run": False, "image": "backend"}, {"watch": "failure", "rollback": "success"}))
+        for st in steps[2:]:
+            self.assertEqual(st["working-directory"], "clients/typescript")
+        self.assertNotIn("api-client", RELEASE["jobs"])
+        names = [s.get("name", "") for s in RELEASE["jobs"]["finish"]["steps"]]
+        self.assertLess(names.index(steps[-1]["name"]), names.index(step_of("finish", "Tag the released commit")["name"]))
 
 
 PREVIOUS = re.search(r"(previous_deployment\(\) \{.*?\n          \})", OPERATE, re.S).group(1)
@@ -1748,13 +1568,135 @@ class CosignRegistryLogin(unittest.TestCase):
                         job_login = True
 
 
+TREE = "7" * 40
+DEV_COMMIT = "sha-" + "1" * 12
+GIT = f'echo {TREE}'
+
+
+class BuildOncePromote(unittest.TestCase):
+    """T356 S7 (plan section 3, Contract 4): the release deploys the tested image of its tree (tree-<tree sha>, signed,
+    labelled with the tree) with no build and no test of its own; only when there is none does build-image.yml build it."""
+
+    lookup = step_of("prepare", "The tested image of this tree")
+    promote = step_of("deploy", "Promote the image")
+
+    def run_lookup(self, python: str, dry_run: str = "false"):
+        env = {"IMAGE": "backend", "SIGNING_KEY": "awskms:///alias/k", "DRY_RUN": dry_run, "RELEASE_COMMIT": COMMIT}
+        return run_step(self.lookup["run"], aws_stub(IN_ECR), env, extra_stubs={"python3": python, "git": GIT}, with_summary=True)
+
+    def run_promote(self, python: str, found: str = "true"):
+        env = {"IMAGE": "backend", "SIGNING_KEY": "awskms:///alias/k", "DIGEST": DIGEST, "FOUND": found, "REGISTRY": "r",
+               "IMAGE_COMMIT": DEV_COMMIT}
+        return run_step(self.promote["run"], aws_stub(IN_ECR), env, extra_stubs={"python3": python, "git": GIT}, with_summary=True)
+
+    def test_the_found_image_path_runs_no_build_job(self):
+        for image in ("backend", "web"):
+            for migrate in (True, False):
+                self.assertNotIn("build", JobGraph._simulate(image, migrate, False, found=True), (image, migrate))
+        self.assertIn("needs.prepare.outputs.found != 'true'", RELEASE["jobs"]["build"]["if"])
+
+    def test_no_job_of_ours_builds_scans_signs_or_tests_an_image(self):
+        # The build, scan, SBOM, signature and tests are build-image.yml's (and the dev push's); the release only promotes.
+        words = re.compile(r"docker (buildx )?build|setup-buildx|trivy|syft|cosign (sign|attest)|pytest|pnpm (run )?test|vitest|playwright", re.I)
+        for name, job in RELEASE["jobs"].items():
+            for st in job.get("steps", []):
+                self.assertNotRegex(str(st.get("run", "")) + str(st.get("uses", "")), words, f"{name}: {st.get('name') or st.get('uses')}")
+        self.assertNotRegex(str(RELEASE["env"]), words)
+
+    def test_the_missing_image_path_calls_build_image_yml_to_push_the_tree(self):
+        job = RELEASE["jobs"]["build"]
+        self.assertRegex(job["uses"], r"^OnePeek/\.github/\.github/workflows/build-image\.yml@[0-9a-f]{40}$")
+        self.assertEqual(job["with"], {"runner": "${{ inputs.runner }}", "image": "${{ inputs.image }}", "environment": "${{ inputs.environment }}",
+                                       "push": True, "role-to-assume": "${{ inputs.role-to-assume }}", "signing-key": "${{ inputs.signing-key }}"})  # fmt: skip
+        for part in ("needs.prepare.outputs.found != 'true'", "!inputs.dry-run", "needs.prepare.outputs.skip != 'true'",
+                     "needs.prepare.outputs.attempt == format('{0}', github.run_attempt)"):
+            self.assertIn(part, job["if"])
+        for image in ("backend", "web"):
+            self.assertIn("build", JobGraph._simulate(image, True, False, found=False), image)
+        # The outputs the release reads are ones build-image.yml declares.
+        build = yaml.safe_load((WORKFLOWS / "build-image.yml").read_text(encoding="utf-8"))
+        declared = set(build[True]["workflow_call"]["outputs"])
+        self.assertTrue({m for m in re.findall(r"needs\.build\.outputs\.([\w-]+)", TEXT)} <= declared)
+        self.assertIn("image-ref", declared)
+
+    def test_a_found_image_is_passed_on_with_no_build(self):
+        python = f'echo found=true; echo digest={DIGEST}; echo image-ref=r@{DIGEST}; echo commit={DEV_COMMIT}; echo reason='
+        out, calls, output, summary, _ = self.run_lookup(python)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"image_identity.py lookup --name onepeek-preprod --image backend --key awskms:///alias/k --tree {TREE} --release-commit {COMMIT}", calls)
+        self.assertIn("found=true", output)
+        self.assertIn(f"digest={DIGEST}", output)
+        self.assertIn(f"commit={DEV_COMMIT}", output)
+        self.assertIn("no build", summary)
+        self.assertNotIn("::warning::", out.stdout)
+
+    def test_a_missing_or_refused_image_goes_to_the_build_with_its_reason(self):
+        out, _, output, summary, _ = self.run_lookup(f'echo found=false; echo commit={COMMIT}; echo "reason=its signature does not verify"')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("found=false", output)
+        self.assertIn("::warning::No verified image of tree " + TREE + ": its signature does not verify", out.stdout)
+        self.assertIn("build fallback", summary)
+
+    def test_an_unreadable_registry_fails_the_release_not_the_lookup(self):
+        out, _, output, _, _ = self.run_lookup("echo AccessDeniedException >&2; exit 1")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertNotIn("found=", output)
+
+    def test_a_dry_run_reads_the_recorded_release_and_looks_nothing_up(self):
+        out, calls, _, _, _ = self.run_lookup(f"echo found=true; echo digest={DIGEST}", dry_run="true")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("image_identity.py recorded", calls)
+        self.assertNotIn(" lookup ", calls)
+
+    def test_promote_checks_both_paths_and_names_the_path(self):
+        python = f'echo tagged=put >> "$GITHUB_OUTPUT"; echo commit={DEV_COMMIT} >> "$GITHUB_OUTPUT"'
+        for found, path in (("true", f"found tree-{TREE}, no build"), ("false", "built by build-image.yml")):
+            out, calls, _, summary, _ = self.run_promote(python, found)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn(f"image_identity.py promote --name onepeek-preprod --image backend --key awskms:///alias/k --tree {TREE} --digest {DIGEST} --environment preprod", calls)
+            self.assertIn(path, summary)
+
+    def test_promote_refuses_an_image_of_another_commit_or_a_refused_image(self):
+        out, _, _, _, _ = self.run_promote(f'echo tagged=put >> "$GITHUB_OUTPUT"; echo commit=sha-{"2" * 12} >> "$GITHUB_OUTPUT"')
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("nothing is deployed", out.stdout)
+        out, _, _, _, _ = self.run_promote('echo "::error::backend is refused: its info.onepeek.tree label is x"; exit 1')
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(self.promote["if"], "${{ !inputs.dry-run }}")
+
+
+class RolloutPhases(unittest.TestCase):
+    """T356 S7 (plan Q3): the ECS rollout phases from the service events, in the run summary; it only reads."""
+    NAME = "The ECS rollout phases"
+    st = step_of("deploy", NAME)
+
+    def test_it_writes_the_phases_and_only_describes(self):
+        ds = DESCRIBE_PY.replace('"(service %s) event %d" % (svc, i)', '["(service %s) has started 1 tasks: (task x)." % svc, '
+                                 '"(service %s) registered 1 targets in (target-group y)" % svc, "(service %s) has stopped 1 running tasks: (task z)." % svc, '
+                                 '"(service %s) other" % svc][i % 4]')
+        out, calls, _, summary, _ = run_step(self.st["run"], "case \"$*\" in " + DESCRIBE + " esac", {"SERVICES": '["api"]'},
+                                             files={"ds.py": ds}, with_summary=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        for phase in ("task started", "healthy", "old task stopped"):
+            self.assertIn("| api | 2026-11-14 22:", summary)
+            self.assertIn(f"| {phase} |", summary)
+        self.assertEqual({line.split()[1] for line in calls.splitlines() if line.startswith("aws ")}, {"ecs"})
+        self.assertNotRegex(calls, r"update-service|register-task-definition|put-|delete-")
+
+    def test_a_failed_read_never_fails_the_release(self):
+        out, _, _ = run_step(self.st["run"], "exit 254", {"SERVICES": '["api", "worker"]'})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.st["timeout-minutes"], 2)
+        self.assertIn("steps.roll.outcome != 'skipped'", self.st["if"])
+
+
 class SkippedBuildBranch(unittest.TestCase):
-    """One of build-image and build-web is always skipped; every job below them must still run (v1.12.5 web release:
-    scan and sbom-sign were skipped, so no digest was recorded)."""
+    """The build job is skipped whenever the tested image of the tree is found (T356 S7); every job below it must still
+    run (v1.12.5 web release: skipped jobs above left later jobs unrun, so no digest was recorded)."""
 
     STATUS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 
-    def test_every_job_below_the_split_build_calls_a_status_function(self):
+    def test_every_job_below_the_build_calls_a_status_function(self):
         root = pathlib.Path(__file__).resolve().parent.parent / ".github" / "workflows"
         jobs = yaml.safe_load((root / "release-ecs.yml").read_text(encoding="utf-8"))["jobs"]
 
@@ -1769,42 +1711,39 @@ class SkippedBuildBranch(unittest.TestCase):
                         todo.append(need)
             return found
 
-        below = [j for j in jobs if ancestors(j) & {"build-image", "build-web"}]
-        self.assertEqual(below, ["db-bootstrap", "deploy", "finish", "api-client", "tag", "notify"])
+        below = [j for j in jobs if "build" in ancestors(j)]
+        self.assertEqual(below, ["db-bootstrap", "deploy", "finish"])
         for job_id in below:
             self.assertRegex(str(jobs[job_id].get("if", "")), self.STATUS,
                              f"release-ecs.yml:{job_id}: below a skipped build job, so it needs !cancelled() or always()")
 
 
 class JobGraph(unittest.TestCase):
-    """Foundation-reset W2.1: five stages, because each job waits about a minute for a runner (2026-11-05: 11.9 of 19.1
-    minutes were waiting). db-bootstrap stays a job (a reusable-workflow call under its own role), the build is two
-    exclusive jobs (only the web build's token reads packages) and the API client publish is its own job (only it holds
-    packages: write), plus the fail-open Slack notice last (W1-SLACK-GH). REL-FAST-2: verify and finish are one job (the
-    same runner class, role and lock token); REL-AUTOTAG adds the tag job (only it holds contents: write), so 9 jobs are
-    defined; the backend runs at most 8 and the web image at most 6."""
+    """Foundation-reset W2.1 and T356 S7: each job waits about a minute for a runner, so the release is prepare (lock,
+    order, version and the image lookup), the build only when no verified image of the tree exists (build-image.yml),
+    db-bootstrap (a reusable-workflow call under its own role), deploy (promote and roll) and finish (verify, rollback,
+    record, unlock, API client, tag and the Slack notice). A found image runs 3 or 4 jobs, a build 4 or 5."""
 
-    JOBS = ["prepare", "build-image", "build-web", "db-bootstrap", "deploy", "finish", "api-client", "tag", "notify"]
+    JOBS = ["prepare", "build", "db-bootstrap", "deploy", "finish"]
 
     def test_the_job_count_is_pinned(self):
         self.assertEqual(list(RELEASE["jobs"]), self.JOBS)
 
     @staticmethod
-    def _simulate(image: str, migrate: bool, dry_run: bool, finish: str = "success", outputs: dict | None = None) -> list[str]:
-        """Evaluates every job's needs and `if` the way Actions does, with every job that runs succeeding (finish: its result)."""
+    def _simulate(image: str, migrate: bool, dry_run: bool, found: bool = True, build: str = "success") -> list[str]:
+        """Evaluates every job's needs and `if` the way Actions does, with every job that runs succeeding (build: its result)."""
         attempt = 1
         inputs = {"image": image, "migrate": migrate, "dry-run": dry_run, "environment": "preprod"}
         result: dict[str, str] = {}
-        finish_outputs = outputs or {"watch": "skipped" if dry_run else "success", "rollback": "skipped"}
-        outputs = {"prepare": {"skip": "false", "attempt": str(attempt)}, "deploy": {"previous": ""},
-                   "finish": finish_outputs}
+        outputs = {"prepare": {"skip": "false", "attempt": str(attempt), "found": "true" if found or dry_run else "false"},
+                   "deploy": {"previous": ""}}
 
         def evaluate(expr: str) -> bool:
             e = expr.strip()
             e = e[3:-2] if e.startswith("${{") else e
             e = re.sub(r"contains\(needs\.\*\.result, '(\w+)'\)", lambda m: repr(m.group(1) in result.values()), e)
             e = re.sub(r"format\('\{0\}', github\.run_attempt\)", repr(str(attempt)), e)
-            e = re.sub(r"needs\.([\w-]+)\.outputs\.(\w+)", lambda m: repr(outputs.get(m.group(1), {}).get(m.group(2), "")), e)
+            e = re.sub(r"needs\.([\w-]+)\.outputs\.([\w-]+)", lambda m: repr(outputs.get(m.group(1), {}).get(m.group(2), "")), e)
             e = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(result[m.group(1)]), e)
             e = re.sub(r"inputs\.([\w-]+)", lambda m: repr(inputs[m.group(1)]), e)
             e = e.replace("!cancelled()", "True").replace("always()", "True")
@@ -1818,34 +1757,39 @@ class JobGraph(unittest.TestCase):
                 go = evaluate(job["if"])
             else:  # the implicit success(): every needed job succeeded
                 go = all(result[n] == "success" for n in needs_of(name))
-            result[name] = ("success" if name != "finish" else finish) if go else "skipped"
+            result[name] = ("success" if name != "build" else build) if go else "skipped"
             if go:
                 ran.append(name)
         return ran
 
-    def test_the_jobs_that_run_per_image_come_from_evaluating_the_conditions(self):
-        every = ["prepare", "build-image", "db-bootstrap", "deploy", "finish", "api-client", "tag", "notify"]
-        self.assertEqual(self._simulate("backend", True, False), every)
-        self.assertEqual(self._simulate("backend", False, False), [j for j in every if j != "db-bootstrap"])
-        web = ["prepare", "build-web", "db-bootstrap", "deploy", "finish", "tag", "notify"]
-        self.assertEqual(self._simulate("web", True, False), web)
-        self.assertEqual(self._simulate("web", False, False), [j for j in web if j != "db-bootstrap"])
-        # A dry run reads the digests back and deploys nothing live: no migrate, watch or client publish.
-        self.assertEqual(self._simulate("backend", True, True), ["prepare", "build-image", "deploy", "finish"])
-        self.assertEqual(self._simulate("web", True, True), ["prepare", "build-web", "deploy", "finish"])
-        self.assertEqual(len(self._simulate("backend", True, False)), 8)
-        self.assertEqual(len(self._simulate("web", False, False)), 6)
+    def test_the_jobs_that_run_come_from_evaluating_the_conditions(self):
+        for image in ("backend", "web"):
+            # Found: the tested image of the tree is promoted, nothing is built.
+            self.assertEqual(self._simulate(image, True, False), ["prepare", "db-bootstrap", "deploy", "finish"], image)
+            self.assertEqual(self._simulate(image, False, False), ["prepare", "deploy", "finish"], image)
+            # Not found: build-image.yml builds it, then the same jobs.
+            self.assertEqual(self._simulate(image, True, False, found=False), self.JOBS, image)
+            self.assertEqual(self._simulate(image, False, False, found=False), ["prepare", "build", "deploy", "finish"], image)
+            # A dry run reads the recorded release back and builds and deploys nothing live.
+            self.assertEqual(self._simulate(image, True, True), ["prepare", "deploy", "finish"], image)
+            self.assertEqual(self._simulate(image, True, True, found=False), ["prepare", "deploy", "finish"], image)
+
+    def test_a_failed_build_stops_before_db_bootstrap_and_deploy_and_finish_still_runs(self):
+        for build in ("failure", "cancelled"):
+            self.assertEqual(self._simulate("backend", True, False, found=False, build=build), ["prepare", "build", "finish"], build)
 
     def test_the_stages_run_in_order(self):
-        self.assertEqual(needs_of("deploy"), ["prepare", "build-image", "build-web", "db-bootstrap"])
-        self.assertEqual(needs_of("finish"), ["prepare", "build-image", "build-web", "db-bootstrap", "deploy"])
-        self.assertEqual(needs_of("api-client"), ["prepare", "finish"])
+        self.assertEqual(needs_of("build"), ["prepare"])
+        self.assertEqual(needs_of("db-bootstrap"), ["prepare", "build"])
+        self.assertEqual(needs_of("deploy"), ["prepare", "build", "db-bootstrap"])
+        self.assertEqual(needs_of("finish"), ["prepare", "build", "db-bootstrap", "deploy"])
 
-    def test_only_api_client_has_packages_write_and_build_web_keeps_packages_read(self):
+    def test_only_finish_has_packages_write_and_the_build_call_keeps_packages_read(self):
+        # T356: the API client publish is a finish step; the build call grants build-image.yml's web job packages: read.
         for name, job in RELEASE["jobs"].items():
             perms = job.get("permissions") or {}
-            self.assertEqual(perms.get("packages") == "write", name == "api-client", name)
-        self.assertEqual(RELEASE["jobs"]["build-web"]["permissions"].get("packages"), "read")
+            self.assertEqual(perms.get("packages") == "write", name == "finish", name)
+        self.assertEqual(RELEASE["jobs"]["build"]["permissions"], {"contents": "read", "id-token": "write", "packages": "read"})
         self.assertNotIn("packages: write", str(RELEASE.get("permissions", "")))
 
     def test_no_registry_password_is_handled_for_the_scan(self):
@@ -1881,12 +1825,14 @@ class JobGraph(unittest.TestCase):
     def test_no_step_gating_a_change_runs_after_a_failure(self):
         # No always() or cancelled() in the build, deploy or verify steps before the rollback, so the lock-attempt
         # check (and every earlier step) gates every change.
-        for name in ("build-image", "build-web", "deploy", "finish"):
+        for name in ("deploy", "finish"):
             steps = RELEASE["jobs"][name]["steps"]
             if name == "finish":   # up to the rollback and its own fresh role session (F668), which share its `if`; the
                 # guard is its first step (always(): it also gates the record), so nothing runs before it either way
                 steps = steps[1:next(i for i, s in enumerate(steps) if s.get("id") == "rollback") - 1]
             for s in steps:
+                if s.get("name", "").startswith(RolloutPhases.NAME):
+                    continue   # a read-only summary (RolloutPhases): it changes nothing, so it gates nothing
                 self.assertNotRegex(str(s.get("if", "")), r"always\(\)|cancelled\(\)", f"{name}: {s.get('name') or s.get('uses')}")
 
     def test_e7_runs_for_the_backend_only(self):
@@ -1904,7 +1850,9 @@ class JobGraph(unittest.TestCase):
         # 2026-11-15): the rollout is 45, each order's rollout and deploy-alarm bake up to 25 minutes, all within 40.
         def limit(job, match):
             return next(s for s in RELEASE["jobs"][job]["steps"] if match(s))["timeout-minutes"]
-        self.assertEqual(limit("build-image", lambda s: s.get("id") == "push"), 20)
+        # T356: the build's own limits are build-image.yml's; the lookup and the promote are seconds of work.
+        self.assertEqual(limit("prepare", lambda s: s.get("id") == "image"), 5)
+        self.assertEqual(limit("deploy", lambda s: s.get("id") == "promote"), 1)
         self.assertEqual(limit("deploy", lambda s: s.get("name", "").startswith("Verify, render, register and run the migrate")), 15)
         self.assertEqual(limit("deploy", lambda s: s.get("id") == "roll"), 45)
         # REL-FAST (2026-11-18): the bake is ECS's own, inside the rollout; the watch is one alarm check after the smoke
@@ -1915,20 +1863,9 @@ class JobGraph(unittest.TestCase):
                 total = sum(s.get("timeout-minutes", 0) for s in job["steps"])
                 self.assertGreaterEqual(job["timeout-minutes"], total, name)
 
-    def test_the_build_steps_are_in_stage_order_and_all_but_the_record_skip_a_dry_run(self):
-        steps = RELEASE["jobs"]["build-image"]["steps"]
-        names = [s.get("id") or s.get("name") or s.get("uses", "") for s in steps]
-        order = ["push", "login", "waiver", "Trivy", "Syft", "record"]
-        found = [next(i for i, n in enumerate(names) if n.startswith(o)) for o in order]
-        self.assertEqual(found, sorted(found))
-        record = steps[found[-1]]
-        self.assertNotIn("if", record)
-        for i in found[:-1]:
-            self.assertIn("!inputs.dry-run", steps[i]["if"], names[i])
-
     def test_the_deploy_steps_are_in_stage_order(self):
         names = [s.get("name", "") for s in RELEASE["jobs"]["deploy"]["steps"]]
-        order = ["This run attempt holds", "Verify, render, register and run the migrate", "Copy /app/dist/assets",
+        order = ["This run attempt holds", "Promote the image", "Verify, render, register and run the migrate", "Copy /app/dist/assets",
                  "E7.", "The gateway routes", "Record every service's current task definition",
                  "Verify, render, register and update each order", "Lambda sandbox", "Verify, render, check the launch settings, register ops"]
         found = [next(i for i, n in enumerate(names) if n.startswith(o)) for o in order]
@@ -1984,12 +1921,19 @@ class VerifyRollsBack(unittest.TestCase):
         for s in steps[1:end + 1]:
             if s.get("name", "") != "Open an issue naming the failure":   # runs only after the rollback, itself gated
                 self.assertIn("env.VERIFY_RUNS == 'true'", s["if"], s.get("name") or s.get("id"))
-        after = [s.get("name") or s.get("uses") for s in steps[end + 1:]]
+        unlock = next(i for i, s in enumerate(steps) if s.get("name", "").startswith("Release the release lock"))
+        after = [s.get("name") or s.get("uses") for s in steps[end + 1:unlock + 1]]
         self.assertTrue(after[0].startswith("Deployment record"), after)
-        self.assertTrue(after[-1].startswith("Release the release lock"), after)
-        for s in steps[end + 1:]:
+        for s in steps[end + 1:unlock + 1]:
             self.assertIn("always()", s["if"], s.get("name") or s.get("uses"))
         self.assertIn("always()", self.job["if"])
+        # T356: the folded tail after the unlock: the API client and the tag only after a clean watch (success()), the
+        # result record and the notice after any result (always()).
+        for s in steps[unlock + 1:]:
+            label = s.get("name") or s.get("uses")
+            gate = "success()" if ("clients/typescript" in str(s) or s.get("id") == "tag") else "always()"
+            self.assertIn(gate, s["if"], label)
+        self.assertEqual(steps[-1]["name"], "One release notice to Slack")
 
 
 if __name__ == "__main__":

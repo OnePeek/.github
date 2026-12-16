@@ -773,9 +773,10 @@ def needs(doc: dict, job: str) -> list[str]:
     return [n] if isinstance(n, str) else n
 
 
-# The jobs that change something: build (signs and records the digest), deploy (migrate, assets, rollout, ops),
-# and finish (verify's rollback, the deployment record; one job since REL-FAST-2). build-web shares build-image's steps.
-GUARDED = ["build-image", "build-web", "deploy", "finish"]
+# The jobs with steps that change something: deploy (promote, migrate, assets, rollout, ops) and finish (verify's
+# rollback, the deployment record; one job since REL-FAST-2). The build fallback (T356 S7) is a call of build-image.yml,
+# with no steps of its own here: its `if` holds the same attempt check, as db-bootstrap's does.
+GUARDED = ["deploy", "finish"]
 
 
 class Wiring(unittest.TestCase):
@@ -789,16 +790,15 @@ class Wiring(unittest.TestCase):
             self.assertGreater(names.index(next(n for n in names if n.startswith(later))), take, later)
         version = next(s for s in RELEASE["jobs"]["prepare"]["steps"] if s.get("id") == "v")
         self.assertEqual(version["if"], "${{ steps.order.outputs.skip != 'true' }}")
-        for job in ("build-image", "build-web"):
-            self.assertEqual(needs(RELEASE, job), ["prepare"], job)
-            self.assertIn("needs.prepare.outputs.skip != 'true'", RELEASE["jobs"][job]["if"], job)
+        self.assertEqual(needs(RELEASE, "build"), ["prepare"])
+        self.assertIn("needs.prepare.outputs.skip != 'true'", RELEASE["jobs"]["build"]["if"])
         for job in RELEASE["jobs"]:
             if job != "prepare":
                 self.assertIn("prepare", needs(RELEASE, job), job)
 
     def test_unlock_always_runs_after_every_deploy_job(self):
         finish = RELEASE["jobs"]["finish"]
-        self.assertEqual(set(needs(RELEASE, "finish")), set(RELEASE["jobs"]) - {"finish", "api-client", "tag", "notify"})
+        self.assertEqual(set(needs(RELEASE, "finish")), set(RELEASE["jobs"]) - {"finish"})
         self.assertIn("lock_finish", FINISH)
         steps = finish["steps"]
         unlock = next(i for i, s in enumerate(steps) if s.get("name") == "Release the release lock")
@@ -842,8 +842,8 @@ class Wiring(unittest.TestCase):
             env = doc["env"]
             self.assertEqual((env["LOCK_WAIT_SECONDS"], env["LOCK_WAIT_CAP_SECONDS"], env["LOCK_QUEUED_WAIT_SECONDS"], env["LOCK_MIGRATE_WAIT_SECONDS"],
                               env["LOCK_POLL_SECONDS"]), ("1800", "7200", "3600", "900", "30"))
-        self.assertEqual(RELEASE["jobs"]["prepare"]["timeout-minutes"], 135)
-        self.assertEqual(RELEASE["jobs"]["finish"]["timeout-minutes"], 130)   # verify's steps too since REL-FAST-2; the delivery probe since T230
+        self.assertEqual(RELEASE["jobs"]["prepare"]["timeout-minutes"], 142)   # the image lookup (T356 S7)
+        self.assertEqual(RELEASE["jobs"]["finish"]["timeout-minutes"], 145)   # verify's steps too since REL-FAST-2; the delivery probe since T230; API client, tag and notice since T356 S7
         self.assertEqual(OPERATE["jobs"]["lock"]["timeout-minutes"], 135)
         self.assertEqual(OPERATE["jobs"]["unlock"]["timeout-minutes"], 60)
 
@@ -912,7 +912,8 @@ class PartialReRun(unittest.TestCase):
         self.assertIn("steps.guard.outcome == 'success'", rollback["if"])
 
     def test_the_reusable_db_bootstrap_call_is_skipped_outside_the_locking_attempt(self):
-        self.assertIn("needs.prepare.outputs.attempt == format('{0}', github.run_attempt)", RELEASE["jobs"]["db-bootstrap"]["if"])
+        for job in ("db-bootstrap", "build"):
+            self.assertIn("needs.prepare.outputs.attempt == format('{0}', github.run_attempt)", RELEASE["jobs"][job]["if"], job)
 
     def test_the_check_fails_on_another_attempt_and_passes_on_the_locking_one(self):
         script = self.guard(RELEASE, "deploy")["run"]

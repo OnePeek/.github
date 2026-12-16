@@ -21,7 +21,15 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 HOOK = "https://hooks.slack.example/services/T000/B000/s3cr3tW3bh00k"
 # The fail-open policy: the only jobs of the release workflows that may carry continue-on-error (job or step) or swallow
 # an error. Everything else in a release fails closed.
-FAIL_OPEN = {("release-ecs.yml", "notify"), ("release-notify.yml", "notify")}
+FAIL_OPEN = {("release-ecs.yml", "finish"), ("release-notify.yml", "notify")}
+# T356 S7: release-ecs.yml's notice is three steps at the end of its finish job (one job hop saved), so there only those
+# steps, and the results step that feeds them, may carry continue-on-error; the job itself fails closed.
+FAIL_OPEN_STEPS = {("release-ecs.yml", "finish"): {"results", "notify-sha", "notify-shared", None}}  # None: the post step
+
+
+def ecs_notify_steps() -> list:
+    """release-ecs.yml's notice: the last three steps of its finish job."""
+    return load("release-ecs.yml")["jobs"]["finish"]["steps"][-3:]
 RELEASE_WORKFLOWS = ("release-ecs.yml", "release-notify.yml", "release-lock.yml", "operate.yml", "deploy-ecs.yml")
 NOW = 1_800_000_000
 
@@ -95,7 +103,7 @@ class Message(unittest.TestCase):
 
     def test_release_ecs_passes_its_alerts_channel_input_to_the_notifier(self):
         doc = load("release-ecs.yml")
-        self.assertEqual(doc["jobs"]["notify"]["steps"][-1]["env"]["ALERTS_CHANNEL"], "${{ inputs.alerts-channel }}")
+        self.assertEqual(doc["jobs"]["finish"]["steps"][-1]["env"]["ALERTS_CHANNEL"], "${{ inputs.alerts-channel }}")
         given = call_of(doc)["inputs"]["alerts-channel"]
         self.assertIs(given.get("required", False), False)
         self.assertEqual(given.get("default", ""), "")  # no channel is fixed here: the caller names it per environment
@@ -345,53 +353,90 @@ class TagJob(unittest.TestCase):
 
 
 class Workflows(unittest.TestCase):
-    def test_both_notify_jobs_run_the_same_steps_but_their_env(self):
-        ecs, own = load("release-ecs.yml")["jobs"]["notify"], load("release-notify.yml")["jobs"]["notify"]
-        strip = lambda steps: [{k: v for k, v in s.items() if k != "env"} if i == len(steps) - 1 else s
-                               for i, s in enumerate(steps)]
-        self.assertEqual(strip(ecs["steps"]), strip(own["steps"]))
-        for job in (ecs, own):
-            self.assertEqual(job["steps"][-1]["run"], "python3 -I _gh/scripts/notify_release.py")
-            self.assertEqual(job["steps"][-1]["env"]["SLACK_WEBHOOK"], "${{ secrets.SLACK_DEPLOYS_WEBHOOK }}")
-            self.assertEqual(job["steps"][1]["with"]["ref"], "${{ job.workflow_sha }}")
-            self.assertEqual(job["steps"][1]["with"]["sparse-checkout"], "scripts/notify_release.py")
+    def test_both_notices_run_the_same_steps_but_their_env_ids_and_ifs(self):
+        own = load("release-notify.yml")["jobs"]["notify"]["steps"]
+        ecs = ecs_notify_steps()
+        strip = lambda steps: [{k: v for k, v in st.items() if k not in ("env", "id", "if") or (k == "env" and i < len(steps) - 1)}
+                               for i, st in enumerate(steps)]
+        self.assertEqual(strip(ecs), strip(own))
+        self.assertEqual([st.get("id") for st in ecs], ["notify-sha", "notify-shared", None])
+        for steps in (ecs, own):
+            self.assertEqual(steps[-1]["run"], "python3 -I _gh/scripts/notify_release.py")
+            self.assertEqual(steps[-1]["env"]["SLACK_WEBHOOK"], "${{ secrets.SLACK_DEPLOYS_WEBHOOK }}")
+            self.assertEqual(steps[1]["with"]["ref"], "${{ job.workflow_sha }}")
+            self.assertEqual(steps[1]["with"]["sparse-checkout"], "scripts/notify_release.py")
 
-    def test_the_notify_jobs_are_fail_open_short_and_on_the_callers_runner(self):
+    def test_the_notices_are_fail_open_short_and_on_our_runners(self):
         # F680: on both releases of 2026-11-15 the notify job, pinned to ubuntu-latest, was never started ("recent account
         # payments have failed or your spending limit needs to be increased"): a job that never starts is red whatever
-        # continue-on-error says. It runs where every other job of the release runs: our small class (F694: prod, an unset
-        # runner and `github` too, so infra's call with no runner input needs no change), canary on canary.
-        for name in ("release-ecs.yml", "release-notify.yml"):
-            job = load(name)["jobs"]["notify"]
-            self.assertIs(job["continue-on-error"], True, name)
-            self.assertLessEqual(job["timeout-minutes"], 3, name)
-            self.assertEqual(job["runs-on"], "${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}",
-                             name)
-            self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"}, name)
-            for step in job["steps"]:
-                self.assertIs(step.get("continue-on-error"), True, (name, step.get("name")))
-                self.assertNotIn("set -x", str(step.get("run", "")), name)
-                self.assertNotIn("SLACK", str(step.get("run", "")), name)  # the URL only ever reaches the script's env
+        # continue-on-error says. release-notify.yml's job runs where every other job of the release runs: our small
+        # class (F694: prod, an unset runner and `github` too), canary on canary. release-ecs.yml's notice runs in its
+        # finish job (our on-demand class) since T356 S7.
+        job = load("release-notify.yml")["jobs"]["notify"]
+        self.assertIs(job["continue-on-error"], True)
+        self.assertLessEqual(job["timeout-minutes"], 3)
+        self.assertEqual(job["runs-on"], "${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}")
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        finish = load("release-ecs.yml")["jobs"]["finish"]
+        self.assertEqual(finish["runs-on"], "onepeek-arm64-od")
+        self.assertEqual(finish["permissions"]["actions"], "read")
+        for name, steps in (("release-notify.yml", job["steps"]), ("release-ecs.yml", ecs_notify_steps())):
+            for st in steps:
+                self.assertIs(st.get("continue-on-error"), True, (name, st.get("name")))
+                self.assertLessEqual(st.get("timeout-minutes", 1), 1, (name, st.get("name")))
+                self.assertNotIn("set -x", str(st.get("run", "")), name)
+                self.assertNotIn("SLACK", str(st.get("run", "")), name)  # the URL only ever reaches the script's env
 
     def test_the_secret_is_optional_in_both(self):
         for name in ("release-ecs.yml", "release-notify.yml"):
             self.assertIs(call_of(load(name))["secrets"]["SLACK_DEPLOYS_WEBHOOK"]["required"], False, name)
 
-    def test_release_ecs_notify_is_last_after_every_job_and_quiet_for_dry_runs_and_skips(self):
+    def test_release_ecs_notice_is_last_always_and_quiet_for_dry_runs_and_skips(self):
         doc = load("release-ecs.yml")
-        job = doc["jobs"]["notify"]
-        self.assertEqual(set(job["needs"]), set(doc["jobs"]) - {"notify"})
-        self.assertEqual(job["if"], "${{ always() && !inputs.dry-run && inputs.environment != 'prod' && "
-                                    "needs.prepare.outputs.skip != 'true' }}")
-        env = job["steps"][-1]["env"]
-        self.assertEqual(env["RESULTS"], "${{ toJSON(needs.*.result) }}")
-        self.assertEqual(env["ROLLBACK"], "${{ needs.finish.outputs.rollback }}")
-        self.assertEqual(env["STATUS"], "${{ needs.finish.outputs.ready }}")
-        self.assertEqual(doc["jobs"]["finish"]["outputs"]["ready"], "${{ steps.ready.outcome }}")
-        ready = [s for s in doc["jobs"]["finish"]["steps"] if s.get("id") == "ready"]
+        finish = doc["jobs"]["finish"]
+        self.assertEqual(set(finish["needs"]), set(doc["jobs"]) - {"finish"})   # finish is the last job
+        self.assertIn("inputs.environment != 'prod'", finish["if"])
+        first, shared, post = ecs_notify_steps()
+        self.assertEqual(first["if"], "${{ always() && !inputs.dry-run && needs.prepare.outputs.skip != 'true' }}")
+        self.assertEqual(shared["if"], "${{ always() && steps.notify-sha.outputs.ok == 'true' }}")
+        self.assertEqual(post["if"], "${{ always() && steps.notify-shared.outcome == 'success' }}")
+        env = post["env"]
+        # RESULTS: the needed jobs' results plus this job's status before the tag step (the tag never decides it).
+        self.assertEqual(env["RESULTS"], "${{ steps.results.outputs.results }}")
+        steps = finish["steps"]
+        ids = [st.get("id") for st in steps]
+        results = steps[ids.index("results")]
+        self.assertLess(ids.index("results"), ids.index("tag"))
+        self.assertEqual(results["if"], first["if"])
+        self.assertEqual(results["env"], {"NEEDS": "${{ toJSON(needs.*.result) }}", "JOB_STATUS": "${{ job.status }}"})
+        self.assertEqual(env["ROLLBACK"], "${{ steps.rollback.outcome }}")
+        self.assertEqual(env["WATCH"], "${{ steps.watch.outcome }}")
+        self.assertEqual(env["STATUS"], "${{ steps.ready.outcome }}")
+        self.assertEqual(env["TAG"], "${{ steps.tag.outcome }}")
+        self.assertEqual(env["TAG_NOTE"], "${{ steps.tag.outputs.note }}")
+        ready = [st for st in steps if st.get("id") == "ready"]
         self.assertEqual(len(ready), 1)
         self.assertIn("/api/status", ready[0]["run"])
         self.assertNotIn("outputs.token", json.dumps(env))  # never the lock token (a step env is shown in the log)
+        self.assertGreater(ids.index("results"), next(i for i, st in enumerate(steps) if st.get("name") == "Release the release lock"))
+
+    def test_the_results_step_appends_this_jobs_status_to_the_needs(self):
+        run = next(st for st in load("release-ecs.yml")["jobs"]["finish"]["steps"] if st.get("id") == "results")["run"]
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "out"
+            subprocess.run(["bash", "-e", "-c", run], check=True, env={**os.environ, "GITHUB_OUTPUT": str(out),
+                           "NEEDS": '[\n  "success",\n  "skipped"\n]', "JOB_STATUS": "failure"})
+            self.assertEqual(out.read_text(), 'results=["success", "skipped", "failure"]\n')
+        self.assertEqual(nr.result_of(base_env(RESULTS='["success", "skipped", "failure"]')), "FAILED")
+
+    def test_an_in_progress_finish_job_names_its_failed_step_never_the_tag_step(self):
+        jobs = [{"name": "release / deploy", "status": "completed", "conclusion": "success", "steps": []},
+                {"name": "release / finish", "status": "in_progress", "conclusion": None,
+                 "steps": [{"name": "Tag the released commit v<version> (idempotent; never moves a tag)", "conclusion": "failure"},
+                           {"name": "Smoke", "conclusion": "failure"}]}]
+        self.assertEqual(nr.failed_step(jobs), "release / finish / Smoke")
+        jobs[1]["steps"] = jobs[1]["steps"][:1]
+        self.assertEqual(nr.failed_step(jobs), "")
 
     def test_release_notify_sends_nothing_for_prod_itself(self):
         # F657: the header and AGENTS.md say no notice for prod; the guard is in the shared workflow, not left to the caller.
@@ -401,8 +446,13 @@ class Workflows(unittest.TestCase):
     def test_fail_open_policy_only_the_notify_jobs_continue_on_error_in_release_workflows(self):
         for name in RELEASE_WORKFLOWS:
             for job_id, job in load(name)["jobs"].items():
-                found = "continue-on-error" in job or any("continue-on-error" in s for s in job.get("steps") or [])
+                found = "continue-on-error" in job or any("continue-on-error" in st for st in job.get("steps") or [])
                 self.assertEqual(found, (name, job_id) in FAIL_OPEN, (name, job_id))
+                allowed = FAIL_OPEN_STEPS.get((name, job_id))
+                if allowed is not None:
+                    self.assertNotIn("continue-on-error", job, (name, job_id))
+                    flagged = {st.get("id") for st in job.get("steps") or [] if "continue-on-error" in st}
+                    self.assertEqual(flagged, allowed, (name, job_id))
 
 
     def test_the_header_says_prod_has_no_notice_on_purpose(self):

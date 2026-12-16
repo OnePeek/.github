@@ -137,11 +137,13 @@ class Safety(unittest.TestCase):
         self.assertEqual((BUILD["runs-on"], WEB["runs-on"]), (form, form))
         self.assertLessEqual(BUILD["timeout-minutes"], 60)
 
-    def test_steps_moved_from_release_ecs_keep_their_pins(self):
-        release = (ROOT / ".github/workflows/release-ecs.yml").read_text(encoding="utf-8")
-        for action in re.findall(r"uses: ([\w./-]+@[0-9a-f]{40})", TEXT):
-            if not action.startswith(("actions/checkout", "actions/upload-artifact", "actions/cache")):
-                self.assertIn(action, release, "same versions as the release build it replaces")
+    def test_the_release_builds_only_through_this_workflow(self):
+        # T356 S7: release-ecs.yml has no build step of its own any more; its build fallback calls this workflow.
+        release = yaml.safe_load((ROOT / ".github/workflows/release-ecs.yml").read_text(encoding="utf-8"))
+        self.assertTrue(release["jobs"]["build"]["uses"].startswith("OnePeek/.github/.github/workflows/build-image.yml@"))
+        steps = [s for job in release["jobs"].values() for s in job.get("steps") or []]
+        for marker in ("docker buildx build", "docker/build-push-action", "syft ", "cosign sign", "cosign attest"):
+            self.assertFalse(any(marker in str(s.get("run", "")) + str(s.get("uses", "")) for s in steps), marker)
 
 
 if __name__ == "__main__":
