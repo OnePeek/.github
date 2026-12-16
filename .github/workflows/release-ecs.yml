@@ -1465,6 +1465,7 @@ jobs:
       COMMIT: ${{ needs.build-image.outputs.commit || needs.build-web.outputs.commit }}
     outputs:
       previous: ${{ steps.previous.outputs.previous }}
+      previous_lambda: ${{ steps.previous.outputs.previous_lambda }}
       services: ${{ steps.index.outputs.services }}
       stable-at: ${{ steps.roll.outputs.stable-at }}
     steps:
@@ -3461,22 +3462,26 @@ jobs:
                   name = os.environ["NAME"] + "-sandbox-" + fn
                   # Not created yet (the first switch-on, T91: infra creates it from the image this release pushes): nothing to put back.
                   # Only a missing function or alias is skipped; any other error (a denied read) stops the release.
-                  alias = subprocess.run(["aws", "lambda", "get-alias", "--function-name", name, "--name", "live"], capture_output=True, text=True)
+                  alias = subprocess.run(["aws", "lambda", "get-alias", "--function-name", name, "--name", "live", "--query", "FunctionVersion", "--output", "text"], capture_output=True, text=True)
                   if alias.returncode != 0:
                       if "ResourceNotFoundException" not in alias.stderr:
                           raise SystemExit(alias.stderr)
                       print("No live alias on " + name + " yet; nothing to record for the put-back.")
                       continue
-                  # The newest published version is the one live points to before this release (the rollback's -2 after it publishes).
-                  versions = [v for v in aws("lambda", "list-versions-by-function", "--function-name", name, "--query", "Versions[].Version", "--output", "text").split() if v.isdigit()]
-                  if versions:
-                      lam[name] = versions[-1]
+                  # The version live points to before this release is the put-back target; not the newest published one,
+                  # which after an earlier rolled-back release is that release's failed version (T91 review).
+                  live = alias.stdout.strip()
+                  if live.isdigit():
+                      lam[name] = live
+                  else:
+                      print("The live alias of " + name + " points to " + repr(live) + ", not a version; nothing to put back.")
           json.dump({"previous": prev, "previous_lambda": lam}, open("previous.json", "w"))
           PY
           # Phase rolling, with previous and previous_lambda, before the first update-service (playbook §5.4a): from here
           # on finish puts every service back unless verify records an end. A failed write means this run has lost the key.
           if [ "${DRY_RUN}" != "true" ]; then lock_write_phase rolling "$(cat previous.json)" || exit 1; fi
           echo "previous=$(python3 -c 'import json;print(json.dumps(json.load(open("previous.json"))["previous"]))')" >> "$GITHUB_OUTPUT"
+          echo "previous_lambda=$(python3 -c 'import json;print(json.dumps(json.load(open("previous.json"))["previous_lambda"]))')" >> "$GITHUB_OUTPUT"
       - name: Verify, render, register and update each order's services in parallel, waiting for each order to be stable
         id: roll
         timeout-minutes: 45   # each order's rollout and deploy-alarm bake up to 25 minutes, all orders within 40 (F661)
@@ -4019,6 +4024,7 @@ jobs:
         timeout-minutes: 25   # its put-back wait 20 (F661), plus the re-registration and the sandbox aliases
         env:
           PREVIOUS: ${{ needs.deploy.outputs.previous }}
+          PREVIOUS_LAMBDA: ${{ needs.deploy.outputs.previous_lambda }}
           HAS_SANDBOX: ${{ contains(inputs.extra-images, 'sandbox') && 'yes' || '' }}
         run: |
           # --- release-lock begin (identical in release-ecs.yml, operate.yml and release-lock.yml; checked by scripts/check_service_list.py) ---
@@ -4867,9 +4873,12 @@ jobs:
             echo "::error::The services put back did not become stable (see above): ${services}."; exit 1
           fi
           if [ -n "${HAS_SANDBOX}" ]; then
-            # The live versions recorded before the rollout (previous_lambda); a function first created after it is not there.
-            echo "${PREVIOUS}" | python3 -c 'import json,sys
-          for f, v in (json.loads(sys.stdin.read() or "{}").get("previous_lambda") or {}).items():
+            # The live versions recorded before the rollout (deploy's previous_lambda output: function -> version); a function
+            # first created after it is not there.
+            echo "${PREVIOUS_LAMBDA}" | python3 -c 'import json,re,sys
+          for f, v in (json.loads(sys.stdin.read() or "{}") or {}).items():
+              if not (re.fullmatch(r"[A-Za-z0-9_-]+", f) and str(v).isdigit()):
+                  sys.exit("bad previous_lambda entry: %r" % f)
               print(f, v)' | while read -r fn ver; do
               aws lambda update-alias --function-name "${fn}" --name live --function-version "${ver}" >/dev/null
               echo "Put the live alias of ${fn} back on version ${ver}."
