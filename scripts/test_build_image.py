@@ -139,11 +139,16 @@ class Safety(unittest.TestCase):
 
     def test_the_release_builds_only_through_this_workflow(self):
         # T356 S7: release-ecs.yml has no build step of its own any more; its build fallback calls this workflow.
+        # The one exception is build-extra (T382, decision 1547): the sandbox image, and no other, which no dev build makes.
         release = yaml.safe_load((ROOT / ".github/workflows/release-ecs.yml").read_text(encoding="utf-8"))
         self.assertTrue(release["jobs"]["build"]["uses"].startswith("OnePeek/.github/.github/workflows/build-image.yml@"))
-        steps = [s for job in release["jobs"].values() for s in job.get("steps") or []]
+        steps = [s for name, job in release["jobs"].items() if name != "build-extra" for s in job.get("steps") or []]
         for marker in ("docker buildx build", "docker/build-push-action", "syft ", "cosign sign", "cosign attest"):
             self.assertFalse(any(marker in str(s.get("run", "")) + str(s.get("uses", "")) for s in steps), marker)
+        extra = [str(s.get("run", "")) for s in release["jobs"]["build-extra"]["steps"]]
+        self.assertEqual([r.count("docker buildx build") for r in extra if "docker buildx build" in r], [1])
+        images = {s["env"]["IMAGE"] for s in release["jobs"]["build-extra"]["steps"] if "IMAGE" in (s.get("env") or {})}
+        self.assertEqual(images, {"sandbox"})
 
 
 if __name__ == "__main__":
