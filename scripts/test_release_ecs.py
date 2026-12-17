@@ -120,6 +120,106 @@ STABLE_FN = re.search(r"# --- stable-wait begin[^\n]*\n.*?# --- stable-wait end 
 
 
 IN_ECR = f"echo {DIGEST}"
+NOT_IN_ECR = 'echo "An error occurred (ImageNotFoundException)" >&2; exit 254'
+BUILT = '{"containerimage.digest": "sha256:' + "b" * 64 + '"}'
+
+
+class BuildExtra(unittest.TestCase):
+    """T91 and T382 (decision 1547): the extra image `sandbox` is built, scanned, signed and recorded by the release
+    itself, beside the main image (found or built), because no dev build makes a tree-<tree> sandbox image."""
+    job = RELEASE["jobs"]["build-extra"]
+    known = step("build-extra", "Only known extra images")
+    push = step("build-extra", "Build the sandbox image")
+    record = step("build-extra", "Syft SPDX SBOM")
+    REF = f"r/onepeek-preprod/sandbox@{DIGEST}"
+
+    def build(self, ecr: str):
+        # The metadata file sits in RUNNER_TEMP; the docker stand-in writes it, as buildx does.
+        return run_step(self.push.replace("${RUNNER_TEMP}", "."), aws_stub(ecr), {"IMAGE": "sandbox"}, files={"meta.json": BUILT})
+
+    def sign(self, recorded: str = "none", cosign: str = ""):
+        aws = f"""case "$*" in
+*"ecr get-login-password"*) echo pw;;
+*get-parameter*release/sandbox/digest*) echo {recorded};;
+*get-parameter*release/sandbox/commit*) echo {COMMIT};;
+esac"""
+        script = self.record.replace("./syft", "syft")
+        return run_step(script, aws, {"IMAGE": "sandbox", "REF": self.REF, "DIGEST": DIGEST, "SIGNING_KEY": "awskms:///alias/k"},
+                        extra_stubs={"syft": "", "cosign": cosign})
+
+    def test_an_unknown_extra_image_is_refused_before_anything_else(self):
+        # delivery-pipelines §16: only the sandbox image has a Dockerfile location among the extra images.
+        self.assertTrue(self.job["steps"][0]["name"].startswith("Only known extra images"))
+        for extra in ("other", "sandbox, other", "sandbox2"):
+            out, calls, _ = run_step(self.known, "", {"EXTRA": extra})
+            self.assertEqual(out.returncode, 1, extra)
+            self.assertIn("No Dockerfile location is defined for the extra image", out.stdout)
+            self.assertEqual(calls, "")
+        for extra in ("sandbox", " ", ","):
+            self.assertEqual(run_step(self.known, "", {"EXTRA": extra})[0].returncode, 0, repr(extra))
+
+    def test_the_sandbox_image_is_built_from_sandbox_parse_at_target_lambda(self):
+        out, calls, output = self.build(NOT_IN_ECR)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"--image-ids imageTag={COMMIT}", calls)
+        builds = [line for line in calls.splitlines() if "docker buildx build" in line]
+        self.assertEqual(len(builds), 1, calls)
+        self.assertTrue(builds[0].endswith(" --target lambda sandbox/parse"), builds[0])
+        self.assertEqual(re.findall(r"--tag (\S+)", builds[0]), [f"111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/sandbox:{COMMIT}"])
+        self.assertIn(f"org.opencontainers.image.version=1.2.3+{COMMIT}", builds[0])
+        self.assertIn("digest=sha256:" + "b" * 64, output)
+
+    def test_this_commits_image_is_reused_without_a_build(self):
+        out, calls, output = self.build(IN_ECR)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("docker buildx", calls)
+        self.assertIn(f"digest={DIGEST}", output)
+
+    def test_any_other_ecr_answer_stops(self):
+        out, calls, output = self.build('echo "AccessDeniedException" >&2; exit 254')
+        self.assertEqual(out.returncode, 1)
+        self.assertNotIn("docker buildx", calls)
+        self.assertNotIn("digest=", output)
+
+    def test_it_is_signed_verified_and_only_then_recorded(self):
+        out, calls, output = self.sign()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        order = [calls.index(c) for c in ("cosign sign", "cosign attest", "cosign verify", "ssm put-parameter --name /onepeek/preprod/release/sandbox/digest",
+                                          "ssm put-parameter --name /onepeek/preprod/release/sandbox/commit")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn(f"sandbox={DIGEST}", output)
+
+    def test_a_signed_and_recorded_image_is_not_signed_twice_but_verified(self):
+        out, calls, output = self.sign(recorded=DIGEST)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("cosign sign", calls)
+        self.assertIn("cosign verify", calls)
+        self.assertIn(f"sandbox={DIGEST}", output)
+
+    def test_a_signature_that_does_not_verify_records_nothing(self):
+        out, calls, output = self.sign(cosign='case "$1" in verify) exit 1;; esac')
+        self.assertNotEqual(out.returncode, 0)
+        self.assertNotIn("put-parameter", calls)
+        self.assertNotIn("sandbox=", output)
+
+    def test_the_scan_blocks_a_critical_finding_before_the_signature(self):
+        names = [s.get("name") or s.get("uses", "") for s in self.job["steps"]]
+        at = lambda start: next(i for i, n in enumerate(names) if n.startswith(start))  # noqa: E731
+        self.assertLess(at("Build the sandbox image"), at("Trivy"))
+        self.assertLess(at("Trivy"), at("Syft SPDX SBOM"))
+        trivy = self.job["steps"][at("Trivy")]
+        self.assertEqual((trivy["with"]["severity"], trivy["with"]["exit-code"], trivy["with"]["image-ref"]), ("CRITICAL", "1", "${{ steps.push.outputs.ref }}"))
+
+    def test_its_digest_reaches_deploy_and_the_deployment_record(self):
+        self.assertEqual(self.job["outputs"], {"sandbox": "${{ steps.record.outputs.sandbox }}"})
+        record = step_of("finish", "Deployment record")["env"]["DIGESTS"]
+        self.assertEqual(RELEASE["jobs"]["deploy"]["env"]["DIGESTS"], record)
+        self.assertIn("sandbox@${{ fromJSON(env.DIGESTS).sandbox }}", step_of("deploy", "Lambda sandbox")["env"]["SANDBOX_REF"])
+        # The expression itself, evaluated as Actions' format() does: valid JSON with and without the extra image.
+        main, tail = re.fullmatch(r"\$\{\{ format\('(.*?)', inputs\.image, .*? && format\('(.*?)', needs\.build-extra\.outputs\.sandbox\) \|\| ''\) \}\}", record).groups()
+        for sandbox in ("", DIGEST):
+            got = json.loads(main.format("backend", "sha256:m", tail.format(sandbox) if sandbox else ""))
+            self.assertEqual(got, {"backend": "sha256:m", **({"sandbox": sandbox} if sandbox else {})})
 
 
 TAG_TEXT = (WORKFLOWS / "release-tag.yml").read_text(encoding="utf-8")
@@ -412,7 +512,8 @@ class Rolling(unittest.TestCase):
         held = held or L.mine()
         return L.run(self.script, keys={L.BACKEND: held}, **{
             "LOCK_TOKEN": L.TOKEN, "SERVICES": '["api", "worker"]', "HAS_SANDBOX": "yes", "DRY_RUN": "false",
-            "AWS_DESCRIBE_SERVICES": L.PREV["api"], "AWS_LIST_VERSIONS_BY_FUNCTION": "$LATEST 1 2 3", **extra})  # fmt: skip
+            "AWS_DESCRIBE_SERVICES": L.PREV["api"], "AWS_GET_ALIAS": "2", "AWS_LIST_VERSIONS_BY_FUNCTION": "$LATEST 1 2 3",
+            **extra})  # fmt: skip
 
     def test_rolling_is_written_with_previous_and_previous_lambda_and_then_the_output(self):
         out = self.previous()
@@ -420,8 +521,13 @@ class Rolling(unittest.TestCase):
         rec = json.loads(out.keys[L.BACKEND])
         self.assertEqual(rec["phase"], "rolling")
         self.assertEqual(rec["previous"], {"api": L.PREV["api"], "worker": L.PREV["api"]})
-        self.assertEqual(rec["previous_lambda"], {"onepeek-preprod-sandbox-parse": "3", "onepeek-preprod-sandbox-fetch": "3"})
+        # T91: the functions the caller names (sandbox-functions, default parse; Fetch is not built), each at the version
+        # its live alias points to (2), not the newest published one (3, a rolled-back release's failed version).
+        self.assertEqual(rec["previous_lambda"], {"onepeek-preprod-sandbox-parse": "2"})
+        both = json.loads(self.previous(SANDBOX_FUNCTIONS="parse fetch").keys[L.BACKEND])["previous_lambda"]
+        self.assertEqual(both, {"onepeek-preprod-sandbox-parse": "2", "onepeek-preprod-sandbox-fetch": "2"})
         self.assertIn('previous={"api": ', out.output)
+        self.assertIn('previous_lambda={"onepeek-preprod-sandbox-parse": "2"}', out.output)
 
     def test_a_lost_key_writes_no_previous_so_verify_never_rolls_back(self):
         out = self.previous(held=L.record(L.REPO, L.RUN, token="e" * 32, scope="backend"))
@@ -532,7 +638,7 @@ class RenderFunction(unittest.TestCase):
         self.assertEqual(deploy["env"]["COMMIT"], "${{ needs.prepare.outputs.commit }}")
         self.assertEqual(deploy["env"]["IMAGE_COMMIT"], "${{ needs.prepare.outputs.image-commit }}")
         self.assertEqual(deploy["env"]["IMAGE_REF"], "${{ needs.prepare.outputs.image-ref || needs.build.outputs.image-ref }}")
-        self.assertEqual(deploy["env"]["DIGESTS"], "${{ format('{{\"{0}\":\"{1}\"}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest) }}")
+        self.assertIn("inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest, needs.build-extra.outputs.sandbox", deploy["env"]["DIGESTS"])  # its JSON: BuildExtra
         users = [st.get("name") or st.get("uses") for st in deploy["steps"] if "IMAGE_COMMIT" in str(st.get("run", ""))]
         self.assertEqual(len(users), 2, users)
         self.assertTrue(users[0].startswith("Promote the image") and users[1].startswith("Copy /app/dist/assets"), users)
@@ -1335,6 +1441,33 @@ class Assets(unittest.TestCase):
         self.assertNotIn(COMMIT, calls)
 
 
+class RollbackPutsTheLiveAliasBack(unittest.TestCase):
+    """T91 review: finish's rollback puts each sandbox function's live alias back on the version recorded before the
+    rollout, read from deploy's own previous_lambda output (deploy's previous output holds the services only)."""
+
+    script = step("finish", "Put every service back on the revision recorded before the rollout")
+
+    def rollback(self, **extra: str):
+        return L.run(self.script, keys={L.BACKEND: L.mine()}, **{
+            "LOCK_TOKEN": L.TOKEN, "PREVIOUS": json.dumps({"api": "first-deploy"}), "HAS_SANDBOX": "yes",
+            "PREVIOUS_LAMBDA": json.dumps({"onepeek-preprod-sandbox-parse": "2"}), **extra})  # fmt: skip
+
+    def test_the_live_alias_goes_back_on_the_recorded_version(self):
+        out = self.rollback()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("lambda update-alias --function-name onepeek-preprod-sandbox-parse --name live --function-version 2", out.calls)
+
+    def test_no_sandbox_in_this_release_moves_no_alias(self):
+        out = self.rollback(HAS_SANDBOX="")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("update-alias", out.calls)
+
+    def test_deploy_exports_previous_lambda_and_the_rollback_reads_that_output(self):
+        self.assertEqual(RELEASE["jobs"]["deploy"]["outputs"]["previous_lambda"], "${{ steps.previous.outputs.previous_lambda }}")
+        rollback = next(s for s in RELEASE["jobs"]["finish"]["steps"] if s.get("id") == "rollback")
+        self.assertEqual(rollback["env"]["PREVIOUS_LAMBDA"], "${{ needs.deploy.outputs.previous_lambda }}")
+
+
 class RollbackIssue(unittest.TestCase):
     def test_the_issue_title_names_the_commit(self):
         self.assertIn('--title "Release ${COMMIT} to ${ENVIRONMENT} rolled back"', step("finish", "Open an issue"))
@@ -1580,8 +1713,8 @@ class BuildOncePromote(unittest.TestCase):
     lookup = step_of("prepare", "The tested image of this tree")
     promote = step_of("deploy", "Promote the image")
 
-    def run_lookup(self, python: str, dry_run: str = "false"):
-        env = {"IMAGE": "backend", "SIGNING_KEY": "awskms:///alias/k", "DRY_RUN": dry_run, "RELEASE_COMMIT": COMMIT}
+    def run_lookup(self, python: str, dry_run: str = "false", extra: str = ""):
+        env = {"IMAGE": "backend", "SIGNING_KEY": "awskms:///alias/k", "DRY_RUN": dry_run, "RELEASE_COMMIT": COMMIT, "EXTRA": extra}
         return run_step(self.lookup["run"], aws_stub(IN_ECR), env, extra_stubs={"python3": python, "git": GIT}, with_summary=True)
 
     def run_promote(self, python: str, found: str = "true"):
@@ -1597,11 +1730,12 @@ class BuildOncePromote(unittest.TestCase):
 
     def test_no_job_of_ours_builds_scans_signs_or_tests_an_image(self):
         # The build, scan, SBOM, signature and tests are build-image.yml's (and the dev push's); the release only promotes.
+        # The one exception is build-extra (the sandbox image, which no dev build makes; BuildExtra).
         words = re.compile(r"docker (buildx )?build|setup-buildx|trivy|syft|cosign (sign|attest)|pytest|pnpm (run )?test|vitest|playwright", re.I)
         for name, job in RELEASE["jobs"].items():
-            for st in job.get("steps", []):
+            for st in job.get("steps", []) if name != "build-extra" else []:
                 self.assertNotRegex(str(st.get("run", "")) + str(st.get("uses", "")), words, f"{name}: {st.get('name') or st.get('uses')}")
-        self.assertNotRegex(str(RELEASE["env"]), words)
+        self.assertNotRegex(str({k: v for k, v in RELEASE["env"].items() if not k.startswith("SYFT_")}), words)  # build-extra's
 
     def test_the_missing_image_path_calls_build_image_yml_to_push_the_tree(self):
         job = RELEASE["jobs"]["build"]
@@ -1647,6 +1781,14 @@ class BuildOncePromote(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("image_identity.py recorded", calls)
         self.assertNotIn(" lookup ", calls)
+        self.assertNotIn("--image sandbox", calls)
+        # With an extra image its recorded signature is checked too, and a bad one fails the dry run.
+        out, calls, output, _, _ = self.run_lookup('case "$*" in *sandbox*) echo digest=extra;; *) echo found=true;; esac', dry_run="true", extra="sandbox")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("image_identity.py recorded --name onepeek-preprod --image sandbox", calls)
+        self.assertNotIn("digest=extra", output)
+        out, _, _, _, _ = self.run_lookup('case "$*" in *sandbox*) exit 1;; esac', dry_run="true", extra="sandbox")
+        self.assertNotEqual(out.returncode, 0)
 
     def test_promote_checks_both_paths_and_names_the_path(self):
         python = f'echo tagged=put >> "$GITHUB_OUTPUT"; echo commit={DEV_COMMIT} >> "$GITHUB_OUTPUT"'
@@ -1722,18 +1864,21 @@ class JobGraph(unittest.TestCase):
     """Foundation-reset W2.1 and T356 S7: each job waits about a minute for a runner, so the release is prepare (lock,
     order, version and the image lookup), the build only when no verified image of the tree exists (build-image.yml),
     db-bootstrap (a reusable-workflow call under its own role), deploy (promote and roll) and finish (verify, rollback,
-    record, unlock, API client, tag and the Slack notice). A found image runs 3 or 4 jobs, a build 4 or 5."""
+    record, unlock, API client, tag and the Slack notice). A found image runs 3 or 4 jobs, a build 4 or 5; a caller that
+    names extra images gets build-extra beside them (the sandbox image)."""
 
-    JOBS = ["prepare", "build", "db-bootstrap", "deploy", "finish"]
+    JOBS = ["prepare", "build", "build-extra", "db-bootstrap", "deploy", "finish"]
+    NO_EXTRA = [j for j in JOBS if j != "build-extra"]
 
     def test_the_job_count_is_pinned(self):
         self.assertEqual(list(RELEASE["jobs"]), self.JOBS)
 
     @staticmethod
-    def _simulate(image: str, migrate: bool, dry_run: bool, found: bool = True, build: str = "success") -> list[str]:
-        """Evaluates every job's needs and `if` the way Actions does, with every job that runs succeeding (build: its result)."""
+    def _simulate(image: str, migrate: bool, dry_run: bool, found: bool = True, build: str = "success",
+                  extra: str = "", build_extra: str = "success") -> list[str]:
+        """Evaluates every job's needs and `if` the way Actions does, with every job that runs succeeding (build, build-extra: their result)."""
         attempt = 1
-        inputs = {"image": image, "migrate": migrate, "dry-run": dry_run, "environment": "preprod"}
+        inputs = {"image": image, "migrate": migrate, "dry-run": dry_run, "environment": "preprod", "extra-images": extra}
         result: dict[str, str] = {}
         outputs = {"prepare": {"skip": "false", "attempt": str(attempt), "found": "true" if found or dry_run else "false"},
                    "deploy": {"previous": ""}}
@@ -1757,7 +1902,7 @@ class JobGraph(unittest.TestCase):
                 go = evaluate(job["if"])
             else:  # the implicit success(): every needed job succeeded
                 go = all(result[n] == "success" for n in needs_of(name))
-            result[name] = ("success" if name != "build" else build) if go else "skipped"
+            result[name] = {"build": build, "build-extra": build_extra}.get(name, "success") if go else "skipped"
             if go:
                 ran.append(name)
         return ran
@@ -1768,7 +1913,7 @@ class JobGraph(unittest.TestCase):
             self.assertEqual(self._simulate(image, True, False), ["prepare", "db-bootstrap", "deploy", "finish"], image)
             self.assertEqual(self._simulate(image, False, False), ["prepare", "deploy", "finish"], image)
             # Not found: build-image.yml builds it, then the same jobs.
-            self.assertEqual(self._simulate(image, True, False, found=False), self.JOBS, image)
+            self.assertEqual(self._simulate(image, True, False, found=False), self.NO_EXTRA, image)
             self.assertEqual(self._simulate(image, False, False, found=False), ["prepare", "build", "deploy", "finish"], image)
             # A dry run reads the recorded release back and builds and deploys nothing live.
             self.assertEqual(self._simulate(image, True, True), ["prepare", "deploy", "finish"], image)
@@ -1778,11 +1923,23 @@ class JobGraph(unittest.TestCase):
         for build in ("failure", "cancelled"):
             self.assertEqual(self._simulate("backend", True, False, found=False, build=build), ["prepare", "build", "finish"], build)
 
+    def test_the_extra_image_is_built_beside_a_found_or_a_built_main_image(self):
+        run = lambda **kw: self._simulate("backend", True, kw.pop("dry_run", False), extra="sandbox", **kw)  # noqa: E731
+        self.assertEqual(run(), ["prepare", "build-extra", "db-bootstrap", "deploy", "finish"])
+        self.assertEqual(run(found=False), self.JOBS)
+        self.assertEqual(run(dry_run=True), ["prepare", "deploy", "finish"])
+        # A sandbox image that did not end built, scanned, signed and recorded deploys nothing; finish still runs.
+        for bad in ("failure", "cancelled", "skipped"):
+            for found in (True, False):
+                self.assertNotIn("deploy", run(found=found, build_extra=bad), (bad, found))
+                self.assertIn("finish", run(found=found, build_extra=bad), (bad, found))
+
     def test_the_stages_run_in_order(self):
         self.assertEqual(needs_of("build"), ["prepare"])
         self.assertEqual(needs_of("db-bootstrap"), ["prepare", "build"])
-        self.assertEqual(needs_of("deploy"), ["prepare", "build", "db-bootstrap"])
-        self.assertEqual(needs_of("finish"), ["prepare", "build", "db-bootstrap", "deploy"])
+        self.assertEqual(needs_of("build-extra"), ["prepare"])
+        self.assertEqual(needs_of("deploy"), ["prepare", "build", "build-extra", "db-bootstrap"])
+        self.assertEqual(needs_of("finish"), ["prepare", "build", "build-extra", "db-bootstrap", "deploy"])
 
     def test_only_finish_has_packages_write_and_the_build_call_keeps_packages_read(self):
         # T356: the API client publish is a finish step; the build call grants build-image.yml's web job packages: read.

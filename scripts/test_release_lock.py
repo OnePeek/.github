@@ -912,7 +912,7 @@ class PartialReRun(unittest.TestCase):
         self.assertIn("steps.guard.outcome == 'success'", rollback["if"])
 
     def test_the_reusable_db_bootstrap_call_is_skipped_outside_the_locking_attempt(self):
-        for job in ("db-bootstrap", "build"):
+        for job in ("db-bootstrap", "build", "build-extra"):
             self.assertIn("needs.prepare.outputs.attempt == format('{0}', github.run_attempt)", RELEASE["jobs"][job]["if"], job)
 
     def test_the_check_fails_on_another_attempt_and_passes_on_the_locking_one(self):

@@ -4,7 +4,8 @@
 # environment prod. The caller only passes inputs. Five stages (foundation-reset W2.1: each job waits about a minute for
 # a runner, so the steps are grouped by stage, not one job per step), in order:
 # prepare (the cross-repo release lock and the order check, playbook §5.4; the version; T356 S7: the tested image of
-# this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml), db-bootstrap (backend only;
+# this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml; beside it
+# build-extra, the sandbox image, only when the caller names extra-images), db-bootstrap (backend only;
 # a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, assets, the
 # rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
 # check; then, always, the deployment record and the unlock; one job since REL-FAST-2; after it, in the same job since
@@ -65,9 +66,13 @@ on:
         type: string
         required: true
       extra-images:
-        description: Further images built in the same run (sandbox). Empty until the sandbox image exists.
+        description: Further images built in the same run (sandbox, from sandbox/parse at Dockerfile target lambda).
         type: string
         default: ""
+      sandbox-functions:
+        description: The sandbox functions onepeek-<env>-sandbox-<fn> whose live alias the release moves (space-separated). A function that does not exist yet is skipped (T91 first switch-on).
+        type: string
+        default: parse
       migrate:
         description: Run the migrate task before the rollout (backend only).
         type: boolean
@@ -132,6 +137,9 @@ env:
   COSIGN_EXPERIMENTAL: "1" # required by the OCI 1.1 referrers mode (delivery-pipelines §5)
   AWS_REGION: ap-south-1
   AWS_DEFAULT_REGION: ap-south-1
+  SYFT_VERSION: 1.55.0 # the Syft install step: pinned, checksum verified, both architectures
+  SYFT_SHA256_A: bb65249542db5fedeeb4d3f9b018b75e7264dbfbbb10486f044581a92f90490d # amd64
+  SYFT_SHA256_B: 929bd163db2d7cd2255d3bcb8967208079813d7b46b0c952f7b794d8e2c7d304 # arm64
   NAME: onepeek-${{ inputs.environment }}
   ENVIRONMENT: ${{ inputs.environment }}
   LOCK_SCOPE: ${{ inputs.image }} # the scope is derived from the image, never a free input (playbook §5.4a "Keys")
@@ -1179,6 +1187,7 @@ jobs:
         timeout-minutes: 5
         env:
           IMAGE: ${{ inputs.image }}
+          EXTRA: ${{ inputs.extra-images }}
           SIGNING_KEY: ${{ inputs.signing-key }}
           DRY_RUN: ${{ inputs.dry-run }}
           RELEASE_COMMIT: ${{ steps.v.outputs.commit }}
@@ -1187,7 +1196,11 @@ jobs:
           aws ecr get-login-password | cosign login "${registry}" --username AWS --password-stdin >/dev/null
           tree=$(git rev-parse 'HEAD^{tree}')
           if [ "${DRY_RUN}" = "true" ]; then
-            # A dry run builds nothing: it renders with the recorded release, signature verified (as before T356).
+            # A dry run builds nothing: it renders with the recorded release, signature verified (as before T356); the
+            # extra images' recorded signatures are only checked (their outputs go to the log).
+            for extra in $(echo "${EXTRA:-}" | tr ',' ' '); do
+              GITHUB_OUTPUT="" python3 -I _gh/scripts/image_identity.py recorded --name "${NAME}" --image "${extra}" --key "${SIGNING_KEY}" --environment "${ENVIRONMENT}"
+            done
             python3 -I _gh/scripts/image_identity.py recorded --name "${NAME}" --image "${IMAGE}" --key "${SIGNING_KEY}" --environment "${ENVIRONMENT}"
             exit 0
           fi
@@ -1226,6 +1239,169 @@ jobs:
       role-to-assume: ${{ inputs.role-to-assume }}
       signing-key: ${{ inputs.signing-key }}
 
+  build-extra:
+    # The extra images (T91: only `sandbox`, sandbox/parse at Dockerfile target lambda, one image for every sandbox
+    # function), beside the main image and never instead of it: no dev build makes a tree-<tree> sandbox image, so the
+    # release builds it at sha-<12 of the release commit>, scans, signs and records it here, in parallel with the main
+    # image's own path (found or built). Only when the caller names extra images and not in a dry run; deploy then needs
+    # its success (T382, decision 1547). A re-run of the commit reuses the pushed image. Same runner class as build.
+    needs: prepare
+    if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && !inputs.dry-run && inputs.extra-images != '' && needs.prepare.outputs.attempt == format('{0}', github.run_attempt) }}
+    runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sandbox: ${{ steps.record.outputs.sandbox }} # the signed, recorded digest; empty when no sandbox image was asked for
+    steps:
+      - name: Only known extra images (each needs a Dockerfile location; delivery-pipelines §16)
+        env:
+          EXTRA: ${{ inputs.extra-images }}
+        run: |
+          for extra in $(echo "${EXTRA}" | tr ',' ' '); do
+            if [ "${extra}" != "sandbox" ]; then
+              echo "::error::No Dockerfile location is defined for the extra image '${extra}'."; exit 1
+            fi
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ inputs.role-to-assume }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: ${{ github.event.repository.name }}-extra-${{ github.run_id }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: ${{ contains(inputs.extra-images, 'sandbox') }}
+      - name: Build the sandbox image for ARM64 and push sha-<12>, or reuse this commit's
+        id: push
+        if: ${{ contains(inputs.extra-images, 'sandbox') }}
+        timeout-minutes: 20
+        env:
+          IMAGE: sandbox
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
+          repo="${registry}/${NAME}/${IMAGE}"
+          # A re-run of this commit: sha-<12> is immutable in ECR and names this commit's build, so the image already
+          # there is reused (UC-DEL-001 row 2). It is scanned again, and signed if it was never recorded.
+          ecr_error=$(mktemp)   # outside the workspace: it is the Docker build context
+          if digest=$(aws ecr describe-images --repository-name "${NAME}/${IMAGE}" --image-ids "imageTag=${COMMIT}" --query 'imageDetails[0].imageDigest' --output text 2>"${ecr_error}"); then
+            echo "Reusing ${IMAGE}:${COMMIT} (${digest}): this commit was built before."
+          elif ! grep -q ImageNotFoundException "${ecr_error}"; then
+            cat "${ecr_error}" >&2
+            exit 1
+          else
+            # The version is metadata only, as SemVer build metadata on the commit: <version>+sha-<12> (playbook §5.2).
+            # ':buildcache' cannot be written twice in an immutable repository: read always, written best effort.
+            docker buildx build --platform linux/arm64 --provenance=false \
+              --label "org.opencontainers.image.version=${VERSION}+${COMMIT}" --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --cache-from "type=registry,ref=${repo}:buildcache" \
+              --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
+              --tag "${repo}:${COMMIT}" --metadata-file "${RUNNER_TEMP}/meta.json" --push --target lambda sandbox/parse
+            digest=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['containerimage.digest'])" "${RUNNER_TEMP}/meta.json")
+          fi
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for ${repo}:${COMMIT} (got '${digest}')."; exit 1; }
+          { echo "digest=${digest}"; echo "ref=${repo}@${digest}"; } >> "$GITHUB_OUTPUT"
+      - name: The waiver file, only if the repository has one
+        id: waiver
+        run: |
+          if [ -f .trivyignore.yaml ]; then echo "file=.trivyignore.yaml" >> "$GITHUB_OUTPUT"; else echo "file=" >> "$GITHUB_OUTPUT"; fi
+      - name: Trivy, a critical finding blocks (DP5). Waivers only in .trivyignore.yaml, with a reason and an expiry date
+        if: ${{ contains(inputs.extra-images, 'sandbox') }}
+        timeout-minutes: 15
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.push.outputs.ref }}
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false
+          trivyignores: ${{ steps.waiver.outputs.file }}
+          version: v0.76.1
+        env:
+          TRIVY_PLATFORM: linux/arm64
+          # No registry password: Trivy reads the AWS credentials configure-aws-credentials exported (ecr:GetAuthorizationToken).
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v2.6.5
+      - name: Cache the verified syft archive (the checksum is checked again on every use)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-tools/syft
+          key: syft-${{ env.SYFT_VERSION }}-${{ runner.arch }}-${{ env.SYFT_SHA256_A }}-${{ env.SYFT_SHA256_B }}
+      - name: Install syft (pinned, checksum verified)
+        env:
+          VERSION: ${{ env.SYFT_VERSION }}
+          SHA256_A: ${{ env.SYFT_SHA256_A }}
+          SHA256_B: ${{ env.SYFT_SHA256_B }}
+        run: |
+          case "${RUNNER_ARCH}" in
+            X64) asset=amd64; sha="${SHA256_A}" ;;
+            ARM64) asset=arm64; sha="${SHA256_B}" ;;
+            *) echo "::error::Unsupported runner architecture ${RUNNER_ARCH}."; exit 1 ;;
+          esac
+          dir="${RUNNER_TEMP}/release-tools/syft"; mkdir -p "${dir}"
+          archive="${dir}/syft_${VERSION}_linux_${asset}.tar.gz"
+          url="https://github.com/anchore/syft/releases/download/v${VERSION}/syft_${VERSION}_linux_${asset}.tar.gz"
+          # A cached archive is never trusted: it is checked like a fresh download, and a bad one is discarded (F125).
+          if [ -f "${archive}" ] && ! echo "${sha}  ${archive}" | sha256sum -c --quiet -; then
+            echo "::warning::The cached syft archive failed its checksum; discarding it."
+            rm -f "${archive}"
+          fi
+          if [ ! -f "${archive}" ]; then
+            # Retries with a delay ride out a download-host outage (504 for two hours: F125); the checksum below still decides.
+            if ! curl -sSfL --connect-timeout 15 --max-time 90 --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 300 -o "${archive}.part" "${url}"; then
+              rm -f "${archive}.part"
+              echo "::error::Could not download syft from github.com after retries (${url})."
+              exit 1
+            fi
+            mv "${archive}.part" "${archive}"
+          fi
+          if ! echo "${sha}  ${archive}" | sha256sum -c -; then
+            rm -f "${archive}"
+            echo "::error::The syft archive does not match its pinned SHA-256; not using it."
+            exit 1
+          fi
+          tar -xzf "${archive}" syft
+      - name: Syft SPDX SBOM, sign, attest, verify the signature, then record the digest (no public transparency log; OCI 1.1 referrers)
+        id: record
+        if: ${{ contains(inputs.extra-images, 'sandbox') }}
+        timeout-minutes: 15
+        env:
+          IMAGE: sandbox
+          REF: ${{ steps.push.outputs.ref }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${REF%%/*}"   # syft and cosign read it
+          ./syft "registry:${REF}" -o "spdx-json=sbom-${IMAGE}.spdx.json"
+          # A reused image was signed and attested before its digest was recorded; its signature is verified again below.
+          recorded_digest=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/digest" --query Parameter.Value --output text 2>/dev/null || true)
+          recorded_commit=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --query Parameter.Value --output text 2>/dev/null || true)
+          if [ "${recorded_digest}" = "${DIGEST}" ] && [ "${recorded_commit}" = "${COMMIT}" ]; then
+            echo "${IMAGE} ${COMMIT} is already signed and recorded."
+          else
+            # cosign v2.6.5 has --registry-referrers-mode on sign only; attest stores its OCI 1.1 referrer with --new-bundle-format (delivery-pipelines §4 row 4).
+            cosign sign --yes --tlog-upload=false --registry-referrers-mode=oci-1-1 --key "${SIGNING_KEY}" "${REF}"
+            cosign attest --yes --tlog-upload=false --new-bundle-format --type spdxjson \
+              --predicate "sbom-${IMAGE}.spdx.json" --key "${SIGNING_KEY}" "${REF}"
+          fi
+          cosign verify --experimental-oci11 --insecure-ignore-tlog=true --key "${SIGNING_KEY}" "${REF}" >/dev/null
+          aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/digest" --type String --overwrite --value "${DIGEST}" >/dev/null
+          aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --type String --overwrite --value "${COMMIT}" >/dev/null
+          echo "${IMAGE}=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Extra image ${IMAGE}@${DIGEST} (${COMMIT}): scanned, signed and recorded." >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ contains(inputs.extra-images, 'sandbox') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-sandbox
+          path: sbom-sandbox.spdx.json
+          retention-days: 7
+
   db-bootstrap:
     # Step 4b (decision 148). Infra's reviewed workflow on its release branch registers and runs db-bootstrap with this
     # signed digest under the onepeek-<env>-deploy-db-bootstrap role, never this repo's deploy role: it creates only missing
@@ -1255,8 +1431,8 @@ jobs:
     # web assets (web), the rollout, then the ops registration (backend; migrate is registered by its own step,
     # db-bootstrap by infra's db-bootstrap workflow, 4b, and db-rotate only by ci-apply). A failed step stops every step
     # after it, as a failed job stopped the jobs after it; the finish job rolls back once `previous` is recorded.
-    needs: [prepare, build, db-bootstrap]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
+    needs: [prepare, build, build-extra, db-bootstrap]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (inputs.extra-images == '' || inputs.dry-run || needs.build-extra.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
     runs-on: onepeek-arm64-od
     timeout-minutes: 140   # above the sum of its step limits (135, with the promote 5 and the rollout phases 2; T356 S7): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
     permissions:
@@ -1267,7 +1443,7 @@ jobs:
       # it sha-<12 of its own commit> and records it before anything renders it (T356 S7).
       IMAGE_REF: ${{ needs.prepare.outputs.image-ref || needs.build.outputs.image-ref }}
       REGISTRY: ${{ needs.prepare.outputs.registry }}
-      DIGESTS: ${{ format('{{"{0}":"{1}"}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest) }}
+      DIGESTS: ${{ format('{{"{0}":"{1}"{2}}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest, needs.build-extra.outputs.sandbox && format(',"sandbox":"{0}"', needs.build-extra.outputs.sandbox) || '') }}
       # COMMIT is the RELEASE commit: it tags every task definition, and the order check of the next release reads that
       # tag (playbook §5.4; decision 1498). IMAGE_COMMIT is only the image's label (the dev commit it was built from):
       # its release tag in ECR and the web assets folder its baked RELEASE names; it never feeds the order check.
@@ -1275,6 +1451,7 @@ jobs:
       IMAGE_COMMIT: ${{ needs.prepare.outputs.image-commit }}
     outputs:
       previous: ${{ steps.previous.outputs.previous }}
+      previous_lambda: ${{ steps.previous.outputs.previous_lambda }}
       services: ${{ steps.index.outputs.services }}
       stable-at: ${{ steps.roll.outputs.stable-at }}
     steps:
@@ -2464,6 +2641,7 @@ jobs:
         env:
           SERVICES: ${{ steps.index.outputs.services }}
           HAS_SANDBOX: ${{ contains(inputs.extra-images, 'sandbox') && 'yes' || '' }}
+          SANDBOX_FUNCTIONS: ${{ inputs.sandbox-functions }}
           DRY_RUN: ${{ inputs.dry-run }}
           LOCK_TOKEN: ${{ needs.prepare.outputs.token }}
         run: |
@@ -3300,18 +3478,30 @@ jobs:
               # A service first deployed by this release has no revision before it (playbook §5.4a): the put-back scales it to 0.
               prev[svc] = td if td and td != "None" else "first-deploy"
           if os.environ.get("HAS_SANDBOX"):
-              for fn in ("parse", "fetch"):
+              for fn in os.environ.get("SANDBOX_FUNCTIONS", "parse").split():
                   name = os.environ["NAME"] + "-sandbox-" + fn
-                  # The newest published version is the one live points to before this release (the rollback's -2 after it publishes).
-                  versions = [v for v in aws("lambda", "list-versions-by-function", "--function-name", name, "--query", "Versions[].Version", "--output", "text").split() if v.isdigit()]
-                  if versions:
-                      lam[name] = versions[-1]
+                  # Not created yet (the first switch-on, T91: infra creates it from the image this release pushes): nothing to put back.
+                  # Only a missing function or alias is skipped; any other error (a denied read) stops the release.
+                  alias = subprocess.run(["aws", "lambda", "get-alias", "--function-name", name, "--name", "live", "--query", "FunctionVersion", "--output", "text"], capture_output=True, text=True)
+                  if alias.returncode != 0:
+                      if "ResourceNotFoundException" not in alias.stderr:
+                          raise SystemExit(alias.stderr)
+                      print("No live alias on " + name + " yet; nothing to record for the put-back.")
+                      continue
+                  # The version live points to before this release is the put-back target; not the newest published one,
+                  # which after an earlier rolled-back release is that release's failed version (T91 review).
+                  live = alias.stdout.strip()
+                  if live.isdigit():
+                      lam[name] = live
+                  else:
+                      print("The live alias of " + name + " points to " + repr(live) + ", not a version; nothing to put back.")
           json.dump({"previous": prev, "previous_lambda": lam}, open("previous.json", "w"))
           PY
           # Phase rolling, with previous and previous_lambda, before the first update-service (playbook §5.4a): from here
           # on finish puts every service back unless verify records an end. A failed write means this run has lost the key.
           if [ "${DRY_RUN}" != "true" ]; then lock_write_phase rolling "$(cat previous.json)" || exit 1; fi
           echo "previous=$(python3 -c 'import json;print(json.dumps(json.load(open("previous.json"))["previous"]))')" >> "$GITHUB_OUTPUT"
+          echo "previous_lambda=$(python3 -c 'import json;print(json.dumps(json.load(open("previous.json"))["previous_lambda"]))')" >> "$GITHUB_OUTPUT"
       - name: Verify, render, register and update each order's services in parallel, waiting for each order to be stable
         id: roll
         timeout-minutes: 45   # each order's rollout and deploy-alarm bake up to 25 minutes, all orders within 40 (F661)
@@ -3583,8 +3773,17 @@ jobs:
         if: ${{ !inputs.dry-run && contains(inputs.extra-images, 'sandbox') }}
         env:
           SANDBOX_REF: ${{ env.REGISTRY }}/onepeek-${{ inputs.environment }}/sandbox@${{ fromJSON(env.DIGESTS).sandbox }}
+          SANDBOX_FUNCTIONS: ${{ inputs.sandbox-functions }}
         run: |
-          for fn in parse fetch; do
+          for fn in ${SANDBOX_FUNCTIONS}; do
+            # The first switch-on (T91): the function does not exist until infra creates it from the image this release
+            # pushed; the next release moves it.
+            # Only a missing function or alias is skipped; any other error (a denied read) fails the step.
+            if ! err=$(aws lambda get-alias --function-name "${NAME}-sandbox-${fn}" --name live 2>&1 >/dev/null); then
+              if ! echo "${err}" | grep -q ResourceNotFoundException; then echo "${err}" >&2; exit 1; fi
+              echo "::notice::${NAME}-sandbox-${fn} has no live alias yet: skipped (infra creates it from ${SANDBOX_REF})."
+              continue
+            fi
             aws lambda update-function-code --function-name "${NAME}-sandbox-${fn}" \
               --image-uri "${SANDBOX_REF}" >/dev/null
             aws lambda wait function-updated --function-name "${NAME}-sandbox-${fn}"
@@ -3690,7 +3889,7 @@ jobs:
     # (backend) and the version tag after a clean release only, then the notice, always (fail-open). The packages and
     # contents write scopes are used by those two steps only.
     # Outputs: the watch and rollback outcomes and the readiness result.
-    needs: [prepare, build, db-bootstrap, deploy]
+    needs: [prepare, build, build-extra, db-bootstrap, deploy]
     if: ${{ always() && needs.prepare.result != 'skipped' && inputs.environment != 'prod' }}
     runs-on: onepeek-arm64-od
     # Above the sum of its step limits: the verify steps 10 + 5 + 10 + 8 + 8 + 2 + 25 = 68 (the delivery probe 8, T230),
@@ -3889,6 +4088,7 @@ jobs:
         timeout-minutes: 25   # its put-back wait 20 (F661), plus the re-registration and the sandbox aliases
         env:
           PREVIOUS: ${{ needs.deploy.outputs.previous }}
+          PREVIOUS_LAMBDA: ${{ needs.deploy.outputs.previous_lambda }}
           HAS_SANDBOX: ${{ contains(inputs.extra-images, 'sandbox') && 'yes' || '' }}
         run: |
           # --- release-lock begin (identical in release-ecs.yml, operate.yml and release-lock.yml; checked by scripts/check_service_list.py) ---
@@ -4737,9 +4937,15 @@ jobs:
             echo "::error::The services put back did not become stable (see above): ${services}."; exit 1
           fi
           if [ -n "${HAS_SANDBOX}" ]; then
-            for fn in parse fetch; do
-              prev=$(aws lambda list-versions-by-function --function-name "${NAME}-sandbox-${fn}" --query 'Versions[-2].Version' --output text)
-              aws lambda update-alias --function-name "${NAME}-sandbox-${fn}" --name live --function-version "${prev}" >/dev/null
+            # The live versions recorded before the rollout (deploy's previous_lambda output: function -> version); a function
+            # first created after it is not there.
+            echo "${PREVIOUS_LAMBDA}" | python3 -c 'import json,re,sys
+          for f, v in (json.loads(sys.stdin.read() or "{}") or {}).items():
+              if not (re.fullmatch(r"[A-Za-z0-9_-]+", f) and str(v).isdigit()):
+                  sys.exit("bad previous_lambda entry: %r" % f)
+              print(f, v)' | while read -r fn ver; do
+              aws lambda update-alias --function-name "${fn}" --name live --function-version "${ver}" >/dev/null
+              echo "Put the live alias of ${fn} back on version ${ver}."
             done
           fi
       - name: Open an issue naming the failure
@@ -5590,7 +5796,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
           NEXT_VERSION: ${{ needs.prepare.outputs.version }}
-          DIGESTS: ${{ format('{{"{0}":"{1}"}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest) }}
+          DIGESTS: ${{ format('{{"{0}":"{1}"{2}}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest, needs.build-extra.outputs.sandbox && format(',"sandbox":"{0}"', needs.build-extra.outputs.sandbox) || '') }}
           SERVICES: ${{ needs.deploy.outputs.services }}
           WATCH: ${{ steps.watch.outcome }}
           ROLLBACK: ${{ steps.rollback.outcome }}
