@@ -147,15 +147,24 @@ class BuildReuse(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn(f"--build-arg RELEASE={COMMIT}", calls)
 
-    def test_extra_images_are_refused_until_their_dockerfile_location_exists(self):
-        # delivery-pipelines §16: the sandbox image waits for document parsing; extra-images stays empty until then.
-        for extra in ("sandbox", "sandbox, other"):
+    def test_an_unknown_extra_image_is_refused(self):
+        # delivery-pipelines §16: only the sandbox image has a Dockerfile location among the extra images.
+        for extra in ("other", "sandbox, other"):
             out, calls, _ = run_step(self.script, aws_stub(IN_ECR), {"EXTRA": extra})
             self.assertEqual(out.returncode, 1, extra)
-            self.assertIn("No Dockerfile location is defined for the extra images", out.stdout)
-            self.assertNotIn("aws ", calls)
+            self.assertIn("No Dockerfile location is defined for the extra image 'other'", out.stdout)
         for extra in ("", " ", ","):
             self.assertEqual(run_step(self.script, aws_stub(IN_ECR), {"EXTRA": extra})[0].returncode, 0, repr(extra))
+
+    def test_the_sandbox_image_is_built_from_sandbox_parse_at_target_lambda(self):
+        # T91: one sandbox image, sandbox/parse at Dockerfile target lambda, pushed to <name>/sandbox.
+        out, calls, _ = run_step(self.script, aws_stub(NOT_IN_ECR), {"EXTRA": "sandbox"}, files={"meta.json": BUILT})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        builds = [line for line in calls.splitlines() if "docker buildx build" in line]
+        self.assertEqual(len(builds), 2, calls)
+        self.assertTrue(builds[1].endswith(" sandbox/parse"), builds[1])
+        self.assertIn("--target lambda", builds[1])
+        self.assertIn("/sandbox:", builds[1])
 
     def test_any_other_ecr_answer_stops(self):
         out, calls, _ = run_step(self.script, aws_stub('echo "AccessDeniedException" >&2; exit 254'))
@@ -613,7 +622,8 @@ class Rolling(unittest.TestCase):
         held = held or L.mine()
         return L.run(self.script, keys={L.BACKEND: held}, **{
             "LOCK_TOKEN": L.TOKEN, "SERVICES": '["api", "worker"]', "HAS_SANDBOX": "yes", "DRY_RUN": "false",
-            "AWS_DESCRIBE_SERVICES": L.PREV["api"], "AWS_LIST_VERSIONS_BY_FUNCTION": "$LATEST 1 2 3", **extra})  # fmt: skip
+            "AWS_DESCRIBE_SERVICES": L.PREV["api"], "AWS_GET_ALIAS": "2", "AWS_LIST_VERSIONS_BY_FUNCTION": "$LATEST 1 2 3",
+            **extra})  # fmt: skip
 
     def test_rolling_is_written_with_previous_and_previous_lambda_and_then_the_output(self):
         out = self.previous()
@@ -621,8 +631,13 @@ class Rolling(unittest.TestCase):
         rec = json.loads(out.keys[L.BACKEND])
         self.assertEqual(rec["phase"], "rolling")
         self.assertEqual(rec["previous"], {"api": L.PREV["api"], "worker": L.PREV["api"]})
-        self.assertEqual(rec["previous_lambda"], {"onepeek-preprod-sandbox-parse": "3", "onepeek-preprod-sandbox-fetch": "3"})
+        # T91: the functions the caller names (sandbox-functions, default parse; Fetch is not built), each at the version
+        # its live alias points to (2), not the newest published one (3, a rolled-back release's failed version).
+        self.assertEqual(rec["previous_lambda"], {"onepeek-preprod-sandbox-parse": "2"})
+        both = json.loads(self.previous(SANDBOX_FUNCTIONS="parse fetch").keys[L.BACKEND])["previous_lambda"]
+        self.assertEqual(both, {"onepeek-preprod-sandbox-parse": "2", "onepeek-preprod-sandbox-fetch": "2"})
         self.assertIn('previous={"api": ', out.output)
+        self.assertIn('previous_lambda={"onepeek-preprod-sandbox-parse": "2"}', out.output)
 
     def test_a_lost_key_writes_no_previous_so_verify_never_rolls_back(self):
         out = self.previous(held=L.record(L.REPO, L.RUN, token="e" * 32, scope="backend"))
@@ -1522,6 +1537,33 @@ class Assets(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn(f"--prefix {COMMIT}/", calls)
         self.assertIn(f"s3 sync ./assets-out s3://onepeek-preprod-web-assets/{COMMIT}/", calls)
+
+
+class RollbackPutsTheLiveAliasBack(unittest.TestCase):
+    """T91 review: finish's rollback puts each sandbox function's live alias back on the version recorded before the
+    rollout, read from deploy's own previous_lambda output (deploy's previous output holds the services only)."""
+
+    script = step("finish", "Put every service back on the revision recorded before the rollout")
+
+    def rollback(self, **extra: str):
+        return L.run(self.script, keys={L.BACKEND: L.mine()}, **{
+            "LOCK_TOKEN": L.TOKEN, "PREVIOUS": json.dumps({"api": "first-deploy"}), "HAS_SANDBOX": "yes",
+            "PREVIOUS_LAMBDA": json.dumps({"onepeek-preprod-sandbox-parse": "2"}), **extra})  # fmt: skip
+
+    def test_the_live_alias_goes_back_on_the_recorded_version(self):
+        out = self.rollback()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("lambda update-alias --function-name onepeek-preprod-sandbox-parse --name live --function-version 2", out.calls)
+
+    def test_no_sandbox_in_this_release_moves_no_alias(self):
+        out = self.rollback(HAS_SANDBOX="")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("update-alias", out.calls)
+
+    def test_deploy_exports_previous_lambda_and_the_rollback_reads_that_output(self):
+        self.assertEqual(RELEASE["jobs"]["deploy"]["outputs"]["previous_lambda"], "${{ steps.previous.outputs.previous_lambda }}")
+        rollback = next(s for s in RELEASE["jobs"]["finish"]["steps"] if s.get("id") == "rollback")
+        self.assertEqual(rollback["env"]["PREVIOUS_LAMBDA"], "${{ needs.deploy.outputs.previous_lambda }}")
 
 
 class RollbackIssue(unittest.TestCase):

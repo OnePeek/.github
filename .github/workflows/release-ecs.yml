@@ -62,9 +62,13 @@ on:
         type: string
         required: true
       extra-images:
-        description: Further images built in the same run (sandbox). Empty until the sandbox image exists.
+        description: Further images built in the same run (sandbox, from sandbox/parse at Dockerfile target lambda).
         type: string
         default: ""
+      sandbox-functions:
+        description: The sandbox functions onepeek-<env>-sandbox-<fn> whose live alias the release moves (space-separated). A function that does not exist yet is skipped (T91 first switch-on).
+        type: string
+        default: parse
       migrate:
         description: Run the migrate task before the rollout (backend only).
         type: boolean
@@ -1200,48 +1204,53 @@ jobs:
           COMMIT: ${{ needs.prepare.outputs.commit }}
           NPM_TOKEN: ${{ inputs.image == 'web' && github.token || '' }} # web only; packages: read on build-web, each package grants this repo Actions read access
         run: |
-          if [ -n "$(echo "${EXTRA:-}" | tr -d ' ,')" ]; then
-            echo "::error::No Dockerfile location is defined for the extra images '${EXTRA}' (delivery-pipelines §16: the sandbox image waits for document parsing)."
-            exit 1
-          fi
           registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
-          repo="${registry}/${NAME}/${IMAGE}"
-          # A re-run of this commit: sha-<12> is immutable in ECR and names this commit's build, so the image already
-          # there is reused (UC-DEL-001 row 2). It is scanned again, and signed if it was never recorded.
-          ecr_error=$(mktemp)   # outside the workspace: it is the Docker build context
-          if found=$(aws ecr describe-images --repository-name "${NAME}/${IMAGE}" --image-ids "imageTag=${COMMIT}" --query 'imageDetails[0].imageDigest' --output text 2>"${ecr_error}"); then
-            echo "Reusing ${IMAGE}:${COMMIT} (${found}): this commit was built before."
-            echo "digest=${found}" >> "$GITHUB_OUTPUT"
-            echo "${IMAGE}=${found}" > "digest-${IMAGE}.txt"
-            exit 0
-          elif ! grep -q ImageNotFoundException "${ecr_error}"; then
-            cat "${ecr_error}" >&2
-            exit 1
-          fi
           aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
-          # Both tags are immutable in ECR. The ':buildcache' tag cannot be written twice in an immutable repository,
-          # so the cache is read always and written best effort (ignore-error); see the gap noted in the pull request.
           # The version is metadata only, as SemVer build metadata on the commit: <version>+sha-<12> (playbook §5.2).
           label="${VERSION}+${COMMIT}"
-          args=(--platform linux/arm64 --provenance=false
-            --label "org.opencontainers.image.version=${label}" --label "org.opencontainers.image.revision=${GITHUB_SHA}"
-            --cache-from "type=registry,ref=${repo}:buildcache"
-            --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"
-            --tag "${repo}:${COMMIT}"
-            --metadata-file meta.json --push)
-          # Baked into the image, never a start-up variable (aws-stack §16 "Image commit"): the backend's
-          # ONEPEEK_COMMIT, VERSION and REVISION; the web image's RELEASE (its WEB_RELEASE), which names its assets folder.
-          case "${IMAGE}" in
-            backend) args+=(--build-arg "ONEPEEK_COMMIT=${GITHUB_SHA}" --build-arg "VERSION=${label}" --build-arg "REVISION=${GITHUB_SHA}") ;;
-            web) args+=(--build-arg "RELEASE=${COMMIT}") ;;
-          esac
-          if [ -n "${NPM_TOKEN}" ]; then
-            args+=(--secret "id=npm_token,env=NPM_TOKEN")   # a BuildKit secret, never a build argument or layer
-          fi
-          docker buildx build "${args[@]}" .
-          digest=$(python3 -c "import json;print(json.load(open('meta.json'))['containerimage.digest'])")
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          echo "${IMAGE}=${digest}" > "digest-${IMAGE}.txt"
+          build_one() {  # build_one <image> <main|extra>: build and push <image>:sha-<12>, or reuse it; writes digest-<image>.txt
+            local image="$1" kind="$2" repo context="." ecr_error found digest
+            if [ "${kind}" = "extra" ] && [ "${image}" != "sandbox" ]; then
+              echo "::error::No Dockerfile location is defined for the extra image '${image}'."; return 1
+            fi
+            repo="${registry}/${NAME}/${image}"
+            # A re-run of this commit: sha-<12> is immutable in ECR and names this commit's build, so the image already
+            # there is reused (UC-DEL-001 row 2). It is scanned again, and signed if it was never recorded.
+            ecr_error=$(mktemp)   # outside the workspace: it is the Docker build context
+            if found=$(aws ecr describe-images --repository-name "${NAME}/${image}" --image-ids "imageTag=${COMMIT}" --query 'imageDetails[0].imageDigest' --output text 2>"${ecr_error}"); then
+              echo "Reusing ${image}:${COMMIT} (${found}): this commit was built before."
+              echo "${image}=${found}" > "digest-${image}.txt"
+              return 0
+            elif ! grep -q ImageNotFoundException "${ecr_error}"; then
+              cat "${ecr_error}" >&2
+              return 1
+            fi
+            # Both tags are immutable in ECR. The ':buildcache' tag cannot be written twice in an immutable repository,
+            # so the cache is read always and written best effort (ignore-error); see the gap noted in the pull request.
+            local args=(--platform linux/arm64 --provenance=false
+              --label "org.opencontainers.image.version=${label}" --label "org.opencontainers.image.revision=${GITHUB_SHA}"
+              --cache-from "type=registry,ref=${repo}:buildcache"
+              --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"
+              --tag "${repo}:${COMMIT}"
+              --metadata-file meta.json --push)
+            # Baked into the image, never a start-up variable (aws-stack §16 "Image commit"): the backend's
+            # ONEPEEK_COMMIT, VERSION and REVISION; the web image's RELEASE (its WEB_RELEASE), which names its assets folder.
+            # The sandbox image (delivery-pipelines §16, T91): sandbox/parse at target lambda, one image for every sandbox function.
+            case "${image}" in
+              backend) args+=(--build-arg "ONEPEEK_COMMIT=${GITHUB_SHA}" --build-arg "VERSION=${label}" --build-arg "REVISION=${GITHUB_SHA}") ;;
+              web) args+=(--build-arg "RELEASE=${COMMIT}") ;;
+              sandbox) context="sandbox/parse"; args+=(--target lambda) ;;
+            esac
+            if [ "${image}" = "web" ] && [ -n "${NPM_TOKEN}" ]; then
+              args+=(--secret "id=npm_token,env=NPM_TOKEN")   # a BuildKit secret, never a build argument or layer
+            fi
+            docker buildx build "${args[@]}" "${context}"
+            digest=$(python3 -c "import json;print(json.load(open('meta.json'))['containerimage.digest'])")
+            echo "${image}=${digest}" > "digest-${image}.txt"
+          }
+          build_one "${IMAGE}" main
+          for extra in $(echo "${EXTRA:-}" | tr ',' ' '); do build_one "${extra}" extra; done
+          echo "digest=$(cut -d= -f2 "digest-${IMAGE}.txt")" >> "$GITHUB_OUTPUT"
       - name: The scanned image reference (registry, repository and digest)
         id: login
         if: ${{ !inputs.dry-run }}
@@ -1251,6 +1260,9 @@ jobs:
           registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
           digest=$(cut -d= -f2 "digest-${IMAGE}.txt")
           echo "ref=${registry}/${NAME}/${IMAGE}@${digest}" >> "$GITHUB_OUTPUT"
+          if [ -f digest-sandbox.txt ]; then
+            echo "sandbox-ref=${registry}/${NAME}/sandbox@$(cut -d= -f2 digest-sandbox.txt)" >> "$GITHUB_OUTPUT"
+          fi
       - name: The waiver file, only if the repository has one
         id: waiver
         if: ${{ !inputs.dry-run }}
@@ -1258,10 +1270,24 @@ jobs:
           if [ -f .trivyignore.yaml ]; then echo "file=.trivyignore.yaml" >> "$GITHUB_OUTPUT"; else echo "file=" >> "$GITHUB_OUTPUT"; fi
       - name: Trivy, a critical finding blocks (DP5). Waivers only in .trivyignore.yaml, with a reason and an expiry date
         if: ${{ !inputs.dry-run }}
-        timeout-minutes: 15
+        timeout-minutes: 12   # 15 before T91; the sandbox scan's 3 come from here (the job's 60 is the limit, check_runner_labels rule 3)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ steps.login.outputs.ref }}
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false
+          trivyignores: ${{ steps.waiver.outputs.file }}
+          version: v0.76.1
+        env:
+          TRIVY_PLATFORM: linux/arm64
+          # No registry password: Trivy reads the AWS credentials configure-aws-credentials exported (ecr:GetAuthorizationToken).
+      - name: Trivy on the sandbox image, a critical finding blocks (DP5). Waivers only in .trivyignore.yaml, with a reason and an expiry date
+        if: ${{ !inputs.dry-run && contains(inputs.extra-images, 'sandbox') }}
+        timeout-minutes: 3    # the vulnerability database is already downloaded by the scan before
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.login.outputs.sandbox-ref }}
           severity: CRITICAL
           exit-code: "1"
           ignore-unfixed: false
@@ -1319,33 +1345,39 @@ jobs:
         timeout-minutes: 15
         env:
           IMAGE: ${{ inputs.image }}
+          EXTRA: ${{ inputs.extra-images }}
           SIGNING_KEY: ${{ inputs.signing-key }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
           registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
-          digest=$(cut -d= -f2 "digest-${IMAGE}.txt")
-          ref="${registry}/${NAME}/${IMAGE}@${digest}"
           aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
-          ./syft "registry:${ref}" -o spdx-json=sbom.spdx.json
-          # A reused image was signed and attested before its digest was recorded; the record step verifies the signature again.
-          recorded_digest=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/digest" --query Parameter.Value --output text 2>/dev/null || true)
-          recorded_commit=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --query Parameter.Value --output text 2>/dev/null || true)
-          if [ "${recorded_digest}" = "${digest}" ] && [ "${recorded_commit}" = "${COMMIT}" ]; then
-            echo "${IMAGE} ${COMMIT} is already signed and recorded."
-          else
-            # cosign v2.6.5 has --registry-referrers-mode on sign only; attest stores its OCI 1.1 referrer with --new-bundle-format (delivery-pipelines §4 row 4).
-            cosign sign --yes --tlog-upload=false --registry-referrers-mode=oci-1-1 --key "${SIGNING_KEY}" "${ref}"
-            cosign attest --yes --tlog-upload=false --new-bundle-format --type spdxjson \
-              --predicate sbom.spdx.json --key "${SIGNING_KEY}" "${ref}"
-          fi
-          aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/digest" --type String --overwrite --value "${digest}" >/dev/null
-          aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --type String --overwrite --value "${COMMIT}" >/dev/null
-          mv sbom.spdx.json "sbom-${IMAGE}.spdx.json"
+          sign_one() {  # sign_one <image>: SBOM, sign and attest <image>, then record its digest and commit in SSM
+            local IMAGE="$1" digest ref recorded_digest recorded_commit  # shadows the step's IMAGE (the main image) inside
+            digest=$(cut -d= -f2 "digest-${IMAGE}.txt")
+            ref="${registry}/${NAME}/${IMAGE}@${digest}"
+            ./syft "registry:${ref}" -o spdx-json=sbom.spdx.json
+            # A reused image was signed and attested before its digest was recorded; the record step verifies the signature again.
+            recorded_digest=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/digest" --query Parameter.Value --output text 2>/dev/null || true)
+            recorded_commit=$(aws ssm get-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --query Parameter.Value --output text 2>/dev/null || true)
+            if [ "${recorded_digest}" = "${digest}" ] && [ "${recorded_commit}" = "${COMMIT}" ]; then
+              echo "${IMAGE} ${COMMIT} is already signed and recorded."
+            else
+              # cosign v2.6.5 has --registry-referrers-mode on sign only; attest stores its OCI 1.1 referrer with --new-bundle-format (delivery-pipelines §4 row 4).
+              cosign sign --yes --tlog-upload=false --registry-referrers-mode=oci-1-1 --key "${SIGNING_KEY}" "${ref}"
+              cosign attest --yes --tlog-upload=false --new-bundle-format --type spdxjson \
+                --predicate sbom.spdx.json --key "${SIGNING_KEY}" "${ref}"
+            fi
+            aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/digest" --type String --overwrite --value "${digest}" >/dev/null
+            aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --type String --overwrite --value "${COMMIT}" >/dev/null
+            mv sbom.spdx.json "sbom-${IMAGE}.spdx.json"
+          }
+          sign_one "${IMAGE}"
+          for extra in $(echo "${EXTRA:-}" | tr ',' ' '); do sign_one "${extra}"; done
       - if: ${{ !inputs.dry-run }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-${{ inputs.image }}
-          path: sbom-${{ inputs.image }}.spdx.json
+          path: sbom-*.spdx.json
           retention-days: 7
       - name: Read the recorded digests and verify each signature
         id: record
@@ -1433,6 +1465,7 @@ jobs:
       COMMIT: ${{ needs.build-image.outputs.commit || needs.build-web.outputs.commit }}
     outputs:
       previous: ${{ steps.previous.outputs.previous }}
+      previous_lambda: ${{ steps.previous.outputs.previous_lambda }}
       services: ${{ steps.index.outputs.services }}
       stable-at: ${{ steps.roll.outputs.stable-at }}
     steps:
@@ -2588,6 +2621,7 @@ jobs:
         env:
           SERVICES: ${{ steps.index.outputs.services }}
           HAS_SANDBOX: ${{ contains(inputs.extra-images, 'sandbox') && 'yes' || '' }}
+          SANDBOX_FUNCTIONS: ${{ inputs.sandbox-functions }}
           DRY_RUN: ${{ inputs.dry-run }}
           LOCK_TOKEN: ${{ needs.prepare.outputs.token }}
         run: |
@@ -3424,18 +3458,30 @@ jobs:
               # A service first deployed by this release has no revision before it (playbook §5.4a): the put-back scales it to 0.
               prev[svc] = td if td and td != "None" else "first-deploy"
           if os.environ.get("HAS_SANDBOX"):
-              for fn in ("parse", "fetch"):
+              for fn in os.environ.get("SANDBOX_FUNCTIONS", "parse").split():
                   name = os.environ["NAME"] + "-sandbox-" + fn
-                  # The newest published version is the one live points to before this release (the rollback's -2 after it publishes).
-                  versions = [v for v in aws("lambda", "list-versions-by-function", "--function-name", name, "--query", "Versions[].Version", "--output", "text").split() if v.isdigit()]
-                  if versions:
-                      lam[name] = versions[-1]
+                  # Not created yet (the first switch-on, T91: infra creates it from the image this release pushes): nothing to put back.
+                  # Only a missing function or alias is skipped; any other error (a denied read) stops the release.
+                  alias = subprocess.run(["aws", "lambda", "get-alias", "--function-name", name, "--name", "live", "--query", "FunctionVersion", "--output", "text"], capture_output=True, text=True)
+                  if alias.returncode != 0:
+                      if "ResourceNotFoundException" not in alias.stderr:
+                          raise SystemExit(alias.stderr)
+                      print("No live alias on " + name + " yet; nothing to record for the put-back.")
+                      continue
+                  # The version live points to before this release is the put-back target; not the newest published one,
+                  # which after an earlier rolled-back release is that release's failed version (T91 review).
+                  live = alias.stdout.strip()
+                  if live.isdigit():
+                      lam[name] = live
+                  else:
+                      print("The live alias of " + name + " points to " + repr(live) + ", not a version; nothing to put back.")
           json.dump({"previous": prev, "previous_lambda": lam}, open("previous.json", "w"))
           PY
           # Phase rolling, with previous and previous_lambda, before the first update-service (playbook §5.4a): from here
           # on finish puts every service back unless verify records an end. A failed write means this run has lost the key.
           if [ "${DRY_RUN}" != "true" ]; then lock_write_phase rolling "$(cat previous.json)" || exit 1; fi
           echo "previous=$(python3 -c 'import json;print(json.dumps(json.load(open("previous.json"))["previous"]))')" >> "$GITHUB_OUTPUT"
+          echo "previous_lambda=$(python3 -c 'import json;print(json.dumps(json.load(open("previous.json"))["previous_lambda"]))')" >> "$GITHUB_OUTPUT"
       - name: Verify, render, register and update each order's services in parallel, waiting for each order to be stable
         id: roll
         timeout-minutes: 45   # each order's rollout and deploy-alarm bake up to 25 minutes, all orders within 40 (F661)
@@ -3668,8 +3714,17 @@ jobs:
         if: ${{ !inputs.dry-run && contains(inputs.extra-images, 'sandbox') }}
         env:
           SANDBOX_REF: ${{ env.REGISTRY }}/onepeek-${{ inputs.environment }}/sandbox@${{ fromJSON(env.DIGESTS).sandbox }}
+          SANDBOX_FUNCTIONS: ${{ inputs.sandbox-functions }}
         run: |
-          for fn in parse fetch; do
+          for fn in ${SANDBOX_FUNCTIONS}; do
+            # The first switch-on (T91): the function does not exist until infra creates it from the image this release
+            # pushed; the next release moves it.
+            # Only a missing function or alias is skipped; any other error (a denied read) fails the step.
+            if ! err=$(aws lambda get-alias --function-name "${NAME}-sandbox-${fn}" --name live 2>&1 >/dev/null); then
+              if ! echo "${err}" | grep -q ResourceNotFoundException; then echo "${err}" >&2; exit 1; fi
+              echo "::notice::${NAME}-sandbox-${fn} has no live alias yet: skipped (infra creates it from ${SANDBOX_REF})."
+              continue
+            fi
             aws lambda update-function-code --function-name "${NAME}-sandbox-${fn}" \
               --image-uri "${SANDBOX_REF}" >/dev/null
             aws lambda wait function-updated --function-name "${NAME}-sandbox-${fn}"
@@ -3969,6 +4024,7 @@ jobs:
         timeout-minutes: 25   # its put-back wait 20 (F661), plus the re-registration and the sandbox aliases
         env:
           PREVIOUS: ${{ needs.deploy.outputs.previous }}
+          PREVIOUS_LAMBDA: ${{ needs.deploy.outputs.previous_lambda }}
           HAS_SANDBOX: ${{ contains(inputs.extra-images, 'sandbox') && 'yes' || '' }}
         run: |
           # --- release-lock begin (identical in release-ecs.yml, operate.yml and release-lock.yml; checked by scripts/check_service_list.py) ---
@@ -4817,9 +4873,15 @@ jobs:
             echo "::error::The services put back did not become stable (see above): ${services}."; exit 1
           fi
           if [ -n "${HAS_SANDBOX}" ]; then
-            for fn in parse fetch; do
-              prev=$(aws lambda list-versions-by-function --function-name "${NAME}-sandbox-${fn}" --query 'Versions[-2].Version' --output text)
-              aws lambda update-alias --function-name "${NAME}-sandbox-${fn}" --name live --function-version "${prev}" >/dev/null
+            # The live versions recorded before the rollout (deploy's previous_lambda output: function -> version); a function
+            # first created after it is not there.
+            echo "${PREVIOUS_LAMBDA}" | python3 -c 'import json,re,sys
+          for f, v in (json.loads(sys.stdin.read() or "{}") or {}).items():
+              if not (re.fullmatch(r"[A-Za-z0-9_-]+", f) and str(v).isdigit()):
+                  sys.exit("bad previous_lambda entry: %r" % f)
+              print(f, v)' | while read -r fn ver; do
+              aws lambda update-alias --function-name "${fn}" --name live --function-version "${ver}" >/dev/null
+              echo "Put the live alias of ${fn} back on version ${ver}."
             done
           fi
       - name: Open an issue naming the failure
