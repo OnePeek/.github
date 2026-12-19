@@ -1230,7 +1230,7 @@ jobs:
       contents: read
       id-token: write
       packages: read # web only: @onepeek/* in the build (build-image.yml's build-web job)
-    uses: OnePeek/.github/.github/workflows/build-image.yml@6f24a90bc6991bde06837088e6c69170abf986ea # v1.35.10
+    uses: OnePeek/.github/.github/workflows/build-image.yml@a03ba7c1f9e2a91b9b918ead52f55966bc25fc18 # v1.35.13
     with:
       runner: ${{ inputs.runner }}
       image: ${{ inputs.image }}
