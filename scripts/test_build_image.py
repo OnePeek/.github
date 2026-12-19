@@ -2,8 +2,11 @@
 any push, push/sign/attest only with push: true, tag tree-<tree sha>, labels revision and tree."""
 from __future__ import annotations
 
+import os
 import pathlib
 import re
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -149,6 +152,50 @@ class Safety(unittest.TestCase):
         self.assertEqual([r.count("docker buildx build") for r in extra if "docker buildx build" in r], [1])
         images = {s["env"]["IMAGE"] for s in release["jobs"]["build-extra"]["steps"] if "IMAGE" in (s.get("env") or {})}
         self.assertEqual(images, {"sandbox"})
+
+
+class ResultStep(unittest.TestCase):
+    """T403: run the real 'Result (verify the pushed signature)' script the way GitHub does (bash -eo pipefail), with a
+    stub cosign, for a fresh push (FOUND empty), a reused tree (FOUND set) and no push."""
+
+    def run_step(self, pushed: str, found: str) -> tuple[subprocess.CompletedProcess, str]:
+        script = STEPS[named("Result (verify the pushed signature)")]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = pathlib.Path(tmp, "cosign")
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+            out, summary = pathlib.Path(tmp, "out"), pathlib.Path(tmp, "summary")
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "PUSHED": pushed, "FOUND": found,
+                   "REF": "r.example/web@sha256:abc", "DIGEST": "sha256:abc", "LOCAL": "web:local",
+                   "SIGNING_KEY": "awskms:///alias/k", "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)}
+            proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                  env=env, capture_output=True, text=True)
+            return proc, out.read_text(encoding="utf-8") if out.exists() else ""
+
+    def test_a_fresh_push_passes(self):
+        proc, out = self.run_step("true", "")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("pushed=true", out)
+        self.assertIn("signed and verified.", proc.stdout)
+        self.assertNotIn("reused", proc.stdout)
+
+    def test_a_reused_tree_says_so(self):
+        proc, _ = self.run_step("true", "true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("(reused: this tree was pushed before)", proc.stdout)
+
+    def test_no_push(self):
+        proc, out = self.run_step("false", "")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("pushed=false", out)
+
+    def test_no_bare_test_in_a_command_substitution(self):
+        # `$([ cond ] && echo x)` with no `||` exits 1 under bash -e when cond is false.
+        for job in ("build-image.yml", "release-ecs.yml"):
+            text = (ROOT / ".github/workflows" / job).read_text(encoding="utf-8")
+            bad = [line.strip() for line in text.splitlines()
+                   if re.search(r"\$\(\[[^\]]*\]\s*&&", line) and "||" not in line]
+            self.assertEqual(bad, [], job)
 
 
 if __name__ == "__main__":
