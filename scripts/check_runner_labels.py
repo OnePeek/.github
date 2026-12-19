@@ -88,8 +88,8 @@ TIMEOUT_EXCEPTIONS = {
     # The release-lock waits (foundation-playbook §5.4a "Waits that fit the runners"; ci-runners.md §5.4 rule 3), all
     # stateful, each under the on-demand lifetime of 180 less 20. Listed even where the class cap allows more, so the
     # limits test (scripts/check_lock_limits.py) reads the same entries.
-    ("OnePeek/.github", "release-ecs.yml", "prepare"): 135,
-    ("OnePeek/.github", "release-ecs.yml", "finish"): 130,  # verify and finish in one job since REL-FAST-2; +10 for the delivery probe (T230)
+    ("OnePeek/.github", "release-ecs.yml", "prepare"): 142,  # +7 for the image lookup (T356 S7)
+    ("OnePeek/.github", "release-ecs.yml", "finish"): 145,  # verify and finish in one job since REL-FAST-2; +10 for the delivery probe (T230); +15 for the API client, tag and notice steps (T356 S7)
     ("OnePeek/.github", "operate.yml", "lock"): 135,
     ("OnePeek/.github", "operate.yml", "unlock"): 60,
     ("OnePeek/.github", "release-lock.yml", "lock"): 135,
@@ -272,7 +272,10 @@ def check_file(path: Path, kind: str, repo: str) -> list[str]:
     if kind == "public":
         for job_id, job in jobs.items():
             given = (job.get("with") or {}).get("runner")
-            if _reusable_call(str(job.get("uses", ""))) and given != PUBLIC_HOSTED:
+            # A shared workflow_call workflow calling another forwards its caller's value as is (T356 S7: release-ecs.yml
+            # calls build-image.yml); the job runs for the private caller, which the nested workflow maps itself.
+            forwards = callable_ and given == "${{ inputs.runner }}"
+            if _reusable_call(str(job.get("uses", ""))) and given != PUBLIC_HOSTED and not forwards:
                 errors.append(f"{where}: job {job_id}: rule 1: a public repo passes runner: {PUBLIC_HOSTED} to every shared "
                               f"workflow (our runners never take a public repo's job), got {given!r}.")
         errors += _public(where, name, doc, jobs, callable_)
