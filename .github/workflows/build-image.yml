@@ -375,7 +375,10 @@ jobs:
           if [ "${PUSHED}" = "true" ]; then
             cosign verify --experimental-oci11 --insecure-ignore-tlog=true --key "${SIGNING_KEY}" "${REF}" >/dev/null
             { echo "image-ref=${REF}"; echo "digest=${DIGEST}"; echo "pushed=true"; } >> "$GITHUB_OUTPUT"
-            line="build-image: ${REF} signed and verified$([ -n "${FOUND}" ] && echo ' (reused: this tree was pushed before)')."
+            # No test-and-echo inside a command substitution here: under bash -e an empty FOUND makes it, and so the whole
+            # assignment, exit 1 after the signature was verified (T403, web release run 50501778857).
+            line="build-image: ${REF} signed and verified."
+            if [ -n "${FOUND}" ]; then line="build-image: ${REF} signed and verified (reused: this tree was pushed before)."; fi
           else
             { echo "image-ref=${LOCAL}"; echo "digest="; echo "pushed=false"; } >> "$GITHUB_OUTPUT"
             line="build-image: ${LOCAL} built, scanned and booted; not pushed (push: false)."
