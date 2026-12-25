@@ -36,15 +36,10 @@ BOOT_AND_IDLE = 20  # the reaper lifetime less 20 minutes for boot and an idle m
 WAITING = ("lock_take", "lock_finish", "lock_freeze")  # lock_freeze waits for a live infra.json holder (§5.4a "Freeze and thaw")
 # Every waiting job (playbook §5.4a "Every wait and its limit"), in minutes: its wait cap and the workflow env that sets
 # it; `inner`, the work after the wait inside the waiting step (the put-back, 20); and `untimed`, what the steps that set
-# no `timeout-minutes` may take. Every other step limit is read from the workflow. `cap_env` is None where no wait is capped.
+# no `timeout-minutes` may take. Every other step limit is read from the workflow.
 TABLE: dict[tuple[str, str], dict] = {
     ("release-ecs.yml", "prepare"): {"cap": 120, "cap_env": "LOCK_WAIT_CAP_SECONDS", "inner": 0, "untimed": 15},  # order check, take, version
-    # deploy only frees a record that has ended, which never waits (cap 0); its row holds the job's limit to the migrate
-    # wait (15), the rollout wait (45) and every other step's limit. `either`: two steps that never run in one release (the
-    # backend migrates, the web app has assets); the larger one counts.
-    ("release-ecs.yml", "deploy"): {"cap": 0, "cap_env": None, "inner": 0, "untimed": 6,
-                                    "either": ("Verify, render, register and run the migrate task", "Copy /app/dist/assets")},
-    ("release-ecs.yml", "put-back"): {"cap": 15, "cap_env": "LOCK_MIGRATE_WAIT_SECONDS", "inner": 20, "untimed": 5},
+    ("release-ecs.yml", "finish"): {"cap": 15, "cap_env": "LOCK_MIGRATE_WAIT_SECONDS", "inner": 20, "untimed": 11},  # the verify steps with no limit (RV-111 N1), the results step (T356 S7)
     ("operate.yml", "lock"): {"cap": 120, "cap_env": "LOCK_WAIT_CAP_SECONDS", "inner": 0, "untimed": 15},
     ("operate.yml", "unlock"): {"cap": 15, "cap_env": "LOCK_MIGRATE_WAIT_SECONDS", "inner": 20, "untimed": 0},
     ("release-lock.yml", "lock"): {"cap": 120, "cap_env": "LOCK_WAIT_CAP_SECONDS", "inner": 0, "untimed": 15},
@@ -90,10 +85,6 @@ def step_limits(job: dict, row: dict) -> tuple[int, list[str]]:
             total += own if own is not None else need
         elif own is not None:
             total += own
-    either = [timeout_minutes(s.get("timeout-minutes")) or 0 for s in job.get("steps") or []
-              if row.get("either") and str(s.get("name", "")).startswith(row["either"])]
-    if len(either) == 2:
-        total -= min(either)
     return total, problems
 
 
@@ -117,7 +108,7 @@ def check(workflows: Path, life: dict[str, int], table: dict | None = None) -> l
             if limit is None or cls is None:
                 problems.append(f"{where}: no readable timeout-minutes or runs-on class ({job.get('timeout-minutes')!r}, {cls!r}).")
                 continue
-            set_cap = env.get(row["cap_env"]) if row["cap_env"] else row["cap"] * 60
+            set_cap = env.get(row["cap_env"])
             if str(set_cap) != str(row["cap"] * 60):
                 problems.append(f"{where}: {row['cap_env']} is {set_cap!r}, but its wait cap is {row['cap']} minutes ({row['cap'] * 60}).")
             steps, step_problems = step_limits(job, row)

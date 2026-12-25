@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """One Slack message per release, at its end, to #deploys (founder decision 2026-11-15; W1-SLACK-GH rulings 1-4).
 
-The one shared notifier: release-ecs.yml (deploy after a healthy release, put-back after any other end, publish when it
-fails) and release-notify.yml (the infra release's last job) run this
+The one shared notifier: release-ecs.yml's finish job (its notify steps) and release-notify.yml (the infra release's last job) run this
 exact file, checked out from OnePeek/.github at the workflow's own commit. It posts one plain-text message:
 
     [<repo>] <version> -> <env>: <RESULT>
@@ -10,7 +9,6 @@ exact file, checked out from OnePeek/.github at the workflow's own commit. It po
     rolled out; after the bake ...: it posts to <channel> (SUCCESS of release-ecs.yml only, WATCH set; REL-FAST, RV-112)
     version tag v<version> not created: <reason>         (release-ecs.yml's tag step failed, was cancelled or left a note; RV-115)
     over budget: <stage> <took> (budget <time>); ...     (BUDGET_LINE set: the growth guard's stages, stage_budget.py; T411)
-    note: <text>                                         (NOTE set: what put-back found, or a failed publish job; T411)
     failed step: <job> / <step>                          (FAILED and ROLLED BACK only, when the jobs API says)
     <run> | <PR #n> | <commit>                           (Slack links)
 
@@ -23,10 +21,10 @@ URL is never printed or put on a command line: curl reads it from its standard i
 curl is scrubbed of it before it is shown.
 
 Environment: SLACK_WEBHOOK, ENVIRONMENT, VERSION, RESULTS (a JSON list of the needed jobs' results, the workflow's
-`toJSON(needs.*.result)`; in release-ecs.yml's put-back job, plus that job's status), ROLLBACK, WATCH (optional), STATUS and STATUS_PATH (optional), STARTED (epoch seconds,
+`toJSON(needs.*.result)`; in release-ecs.yml's finish job, plus that job's status before its tag step), ROLLBACK, WATCH (optional), STATUS and STATUS_PATH (optional), STARTED (epoch seconds,
 optional), HEAD_MESSAGE (optional), ALERTS_CHANNEL (optional: the Slack channel the environment's deploy alarms post to,
 the caller's input; unset, the line says "the alerts channel"), TAG and TAG_NOTE (optional: the tag step's outcome and
-note), BUDGET_LINE (optional: stage_budget.py's output `line`), NOTE (optional), GH_TOKEN (optional, for the failed step and a missing start), and the runner's
+note), BUDGET_LINE (optional: stage_budget.py's output `line`), GH_TOKEN (optional, for the failed step and a missing start), and the runner's
 GITHUB_SERVER_URL, GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_SHA.
 Standard library only.
 """
@@ -111,8 +109,9 @@ TAG_STEP = "Tag the released commit"
 def failed_step(jobs: list) -> str:
     """The first failed job and step of this attempt, never the version tag (job or step).
 
-    The notice is a step of release-ecs.yml's put-back job, which is still in progress (no conclusion yet) when this
-    runs: its failed steps count as well. The version tag never decides the notice (RV-115 r2).
+    T356 S7: the notice is a step of release-ecs.yml's finish job, so that job is still in progress (no conclusion yet)
+    when this runs: its failed steps count as well. The version tag runs after the release and never decides the
+    notice (RV-115 r2), whether it is the old tag job or the finish job's tag step.
     """
     for job in jobs:
         if not isinstance(job, dict) or str(job.get("name", "")).split(" / ")[-1] == "tag":
@@ -175,10 +174,6 @@ def build_message(env: dict, jobs: list | None = None, now: int | None = None) -
         tag_name = "v" + (env.get("VERSION") or "?")
         fallback = "the tag job was cancelled" if tag == "cancelled" else "see the run"  # RV-115 r2
         lines.append("version tag %s not created: %s" % (escape(tag_name[:80]), escape(note)[:300] if note else fallback))
-
-    after = (env.get("NOTE") or "").strip()
-    if after:
-        lines.append("note: %s" % escape(after)[:400])
 
     over = (env.get("BUDGET_LINE") or "").strip()
     if over:

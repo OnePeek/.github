@@ -685,7 +685,6 @@ lock_finish() {  # acts on this run's record by its phase, then unlocks; a recor
   done
   if [ "${#mine[@]}" -eq 0 ]; then echo "No release lock of this run is held."; return 0; fi
   echo "The release lock of this run is in phase ${phase}."
-  echo "found=${phase}" >> "${GITHUB_OUTPUT:-/dev/null}"
   if [ -n "${LOCK_RELEASE_ONLY:-}" ] && { [ "${phase}" = "migrating" ] || [ "${phase}" = "rolling" ]; }; then
     echo "::error::Phase ${phase} is not an end, so mode release frees nothing: mode put-back ends it."; return 1
   fi
