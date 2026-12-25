@@ -2108,37 +2108,39 @@ class VerifyRollsBack(unittest.TestCase):
 
 
 class LockCodeReachesTheLastJob(unittest.TestCase):
-    """T411: the job that ends the lock (finish, unlock) reads the lock's code from a checkout. One failed fetch is
-    retried and changes nothing else; when both fail, the take's own copy (a job output) ends the lock."""
+    """T411: the job that ends the lock (finish, unlock) gets the lock's code from the take's own job output, so no fetch
+    can fail between a rollout and its unlock. Only with no such copy is it checked out, twice at most."""
 
     JOBS = (("release-ecs.yml", "finish", "prepare"), ("operate.yml", "unlock", "lock"))
-    NAMES = ("lock-code", "lock-code-again", "the take's copy")
 
     def steps(self, name: str, job: str) -> list[dict]:
         return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"][job]["steps"]
 
-    def walk(self, steps: list[dict], *fetches: str) -> tuple[list[str], bool, bool]:
-        """Runs the fetch steps with these results: which of them ran, whether the job is still green, and whether _gh is filled."""
-        ok, outcomes, ran, filled = True, {}, [], False
-        for step, name in zip([s for s in steps if fetches_code(s)], self.NAMES, strict=True):
-            if not step_condition(step["if"], ok, {}, outcomes):
-                continue
-            result = fetches[len(ran)]
-            ran.append(name)
-            outcomes[step.get("id", name)] = result
-            filled = filled or result == "success"
-            ok = ok and (result == "success" or step.get("continue-on-error") is True)
-        return ran, ok, filled
+    def walk(self, steps: list[dict], copied: bool, *checkouts: str) -> tuple[int, bool]:
+        """How many checkouts run with these results, and whether the job is still green (no step may hide a failure)."""
+        copy, *fetches = [s for s in steps if fetches_code(s)]
+        self.assertEqual((copy["id"], copy["if"], len(fetches)), ("lock-copy", "${{ always() }}", 2))
+        ok, outcomes, ran = True, {}, 0
+        for step in fetches:
+            self.assertNotIn("continue-on-error", step)
+            expr = step["if"].replace("steps.lock-copy.outputs.ok", repr("true" if copied else ""))
+            if step_condition(expr, ok, {}, outcomes):
+                outcomes[step.get("id", "again")] = checkouts[ran]
+                ok = ok and checkouts[ran] == "success"
+                ran += 1
+        return ran, ok
 
-    def test_a_failed_first_checkout_is_retried_and_a_second_failure_uses_the_takes_copy(self):
+    def test_no_checkout_runs_with_a_copy_and_a_failed_first_checkout_is_retried_without_one(self):
         for name, job, _ in self.JOBS:
             steps = self.steps(name, job)
-            self.assertEqual(self.walk(steps, "success"), (["lock-code"], True, True), name)
+            self.assertEqual(self.walk(steps, True), (0, True), name)
+            self.assertEqual(self.walk(steps, False, "success"), (1, True), name)
             for bad in ("failure", "cancelled"):
-                self.assertEqual(self.walk(steps, bad, "success"), (["lock-code", "lock-code-again"], True, True), name)
-                self.assertEqual(self.walk(steps, bad, bad, "success"), (list(self.NAMES), True, True), name)
-            # With no code at all the job is red, never silently green.
-            self.assertEqual(self.walk(steps, "failure", "failure", "failure"), (list(self.NAMES), False, False), name)
+                self.assertEqual(self.walk(steps, False, bad, "success"), (2, False), name)
+            # The job is red after a failed checkout, so the unlock and what it needs run whatever happened before.
+            unlock = next(i for i, s in enumerate(steps) if s.get("name") == "Release the release lock")
+            needed = [steps[unlock], steps[unlock - 1]] + [s for s in steps if s.get("id") == "role"]
+            self.assertEqual({s["if"] for s in needed}, {"${{ always() }}"}, name)
 
     def test_the_code_is_fetched_before_any_step_that_needs_it_and_the_same_way_twice(self):
         for name, job, _ in self.JOBS:
@@ -2146,16 +2148,16 @@ class LockCodeReachesTheLastJob(unittest.TestCase):
             last = max(i for i, s in enumerate(steps) if fetches_code(s))
             first = min(i for i, s in enumerate(steps) if s.get("uses") == USES or "_gh/actions/release-lock/lock.sh" in str(s.get("run", "")) and not fetches_code(s))
             self.assertLess(last, first, name)
-            one, two, _copy = (s for s in steps if fetches_code(s))
+            _copy, one, two = (s for s in steps if fetches_code(s))
             self.assertEqual((one["uses"], one["with"]), (two["uses"], two["with"]), name)
             self.assertEqual(one["with"]["ref"], "${{ job.workflow_sha }}")
 
-    def test_with_both_checkouts_failed_a_rolling_release_is_still_put_back_and_the_lock_freed(self):
+    def test_with_no_checkout_at_all_a_rolling_release_is_put_back_and_the_lock_freed(self):
         for name, job, take_job in self.JOBS:
             doc = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
             self.assertEqual(doc["jobs"][take_job]["outputs"]["lock-code"], "${{ steps.take.outputs.code }}")
             steps = self.steps(name, job)
-            copy = [s for s in steps if fetches_code(s)][-1]
+            copy = [s for s in steps if fetches_code(s)][0]
             self.assertEqual(copy["env"], {"LOCK_CODE": "${{ needs.%s.outputs.lock-code }}" % take_job})
             taken = L.run(L.TAKE)
             self.assertEqual(taken.returncode, 0, taken.stdout + taken.stderr)
@@ -2173,12 +2175,13 @@ class LockCodeReachesTheLastJob(unittest.TestCase):
                     self.assertIn(f"--service {svc} --task-definition {td}", out.calls)
                 self.assertEqual(out.keys, {}, name)
 
-    def test_no_copy_from_the_take_fails_with_the_reason(self):
+    def test_a_missing_or_broken_copy_leaves_the_checkouts_to_run(self):
         for name, job, _ in self.JOBS:
-            copy = [s for s in self.steps(name, job) if fetches_code(s)][-1]
-            out = L.run(copy["run"], checkout=False, LOCK_CODE="")
-            self.assertEqual(out.returncode, 1)
-            self.assertIn("::error::OnePeek/.github could not be checked out twice", out.stdout)
+            copy = [s for s in self.steps(name, job) if fetches_code(s)][0]
+            for code in ("", "bm90IGEgdGFy"):
+                out = L.run(copy["run"] + "\ntest ! -e _gh\n", checkout=False, LOCK_CODE=code)
+                self.assertEqual((out.returncode, out.output), (0, ""), out.stdout + out.stderr)
+                self.assertIn("::warning::", out.stdout)
 
     def test_the_put_back_mode_runs_in_a_failed_or_cancelled_job_and_no_other_mode_does(self):
         self.assertEqual(ACTION["runs"]["steps"][0]["if"], "${{ inputs.mode == 'put-back' || success() }}")

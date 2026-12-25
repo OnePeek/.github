@@ -360,14 +360,16 @@ class Actions(unittest.TestCase):
 
     def test_every_action_is_composite_with_bash_steps_and_no_secret_context(self):
         names = sorted(p.parent.name for p in ACTIONS.glob("*/action.yml"))
-        self.assertEqual(names, ["contract", "docs", "gitleaks", "no-prerelease-deps", "pins"])
+        self.assertEqual(names, ["contract", "docs", "gitleaks", "no-prerelease-deps", "pins", "release-lock"])
         for path in ACTIONS.glob("*/action.yml"):
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.assertEqual(doc["runs"]["using"], "composite", path)
             self.assertNotRegex(path.read_text(encoding="utf-8"), SECRET_CONTEXT, path)
             for step in doc["runs"]["steps"]:
                 if "run" in step:
-                    self.assertEqual(step.get("shell"), "bash", (path, step.get("name")))
+                    # The lock's code came from workflow steps without a `shell`, which run without pipefail (T411).
+                    shell = "bash -e {0}" if path.parent.name == "release-lock" else "bash"
+                    self.assertEqual(step.get("shell"), shell, (path, step.get("name")))
                     self.assertNotIn("${{", step["run"], (path, step.get("name")))  # values come in through env
                 else:
                     self.assertRegex(step["uses"], r"@[0-9a-f]{40}$", (path, step.get("name")))
