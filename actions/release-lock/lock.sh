@@ -515,6 +515,15 @@ rollout_wait() {  # rollout_wait <cap seconds> <service>=<expected revision[@dep
   # failure, and the cap, print per service every deployment's revision, state and reason, the running, desired and
   # pending counts and the 15 newest events, and say which happened. An unreadable answer is never success: it is polled
   # again, and three in a row fail the wait.
+  # LOCK_STABLE_UNTIL=healthy (T411, release-ecs.yml finish-when: healthy) ends the wait sooner, before ECS's alarm bake: a
+  # service is then also done once its expected revision is PRIMARY, as many of its tasks as desired are RUNNING and
+  # HEALTHY (the container health check) and no older deployment still runs a task. A task list that cannot be read, or a
+  # service without a health check, is not healthy: the service is waited for until stable, as without the setting. The
+  # caller must then wait again until stable, with LOCK_STABLE_SEEN=all: every expected revision was seen PRIMARY, so
+  # another PRIMARY is a rollback by ECS even when it happened between the two waits.
+  # Both together (T411) are the check right before "live" is said: then a service ECS calls COMPLETED must show its
+  # tasks RUNNING and HEALTHY too, because rolloutState stays COMPLETED when a task dies after the rollout.
+  local tasks
   local cap="$1" end unread=0 arg verdict names=()
   shift
   for arg in "$@"; do
@@ -530,6 +539,14 @@ rollout_wait() {  # rollout_wait <cap seconds> <service>=<expected revision[@dep
     for arg in "$@"; do
       if ! aws ecs describe-services --cluster "${NAME}" --services "${arg%%=*}" --output json > "lock-stable-${arg%%=*}.json"; then
         rm -f "lock-stable-${arg%%=*}.json"
+      fi
+      if [ "${LOCK_STABLE_UNTIL:-stable}" = "healthy" ]; then
+        tasks=$(aws ecs list-tasks --cluster "${NAME}" --service-name "${arg%%=*}" --query taskArns --output text) || tasks=""
+        if [ -n "${tasks}" ] && [ "${tasks}" != "None" ]; then
+          # shellcheck disable=SC2086
+          aws ecs describe-tasks --cluster "${NAME}" --tasks ${tasks} --output json > "lock-stable-tasks_${arg%%=*}.json" \
+            || rm -f "lock-stable-tasks_${arg%%=*}.json"
+        fi
       fi
     done
     verdict=$(python3 -c '
@@ -558,7 +575,7 @@ for arg in sys.argv[1:]:
         listed = on_mine
     if listed and want != "-":
         open("lock-stable-seen-" + svc, "w").close()
-    seen = os.path.exists("lock-stable-seen-" + svc)
+    seen = os.path.exists("lock-stable-seen-" + svc) or os.environ.get("LOCK_STABLE_SEEN") == "all"
     state = primary.get("rolloutState")
     failed = [d for d in mine if d.get("rolloutState") == "FAILED"]
     if want == "-":
@@ -572,6 +589,19 @@ for arg in sys.argv[1:]:
     else:
         steady = state == "COMPLETED" if state else primary.get("runningCount") == primary.get("desiredCount")
         verdict = "done" if steady and len(deployments) == 1 else "waiting"
+        healthy = os.environ.get("LOCK_STABLE_UNTIL") == "healthy" and not dep_id
+        again = healthy and os.environ.get("LOCK_STABLE_SEEN") == "all"
+        if healthy and (again or verdict == "waiting"):
+            try:
+                tasks = json.load(open("lock-stable-tasks_%s.json" % svc))["tasks"]
+            except Exception:
+                tasks = []   # not readable: not healthy, so the service is waited for until stable
+            good = [t for t in tasks if rev(t.get("taskDefinitionArn")) == rev(want) and t.get("lastStatus") == "RUNNING" and t.get("healthStatus") == "HEALTHY"]
+            older = sum(d.get("runningCount") or 0 for d in deployments if d is not primary)
+            if primary.get("desiredCount") and len(good) >= primary["desiredCount"] and not older:
+                verdict = "done"
+            elif again and primary.get("desiredCount"):
+                verdict = "waiting"   # COMPLETED, but a task is gone or not healthy
     verdicts.append(verdict)
     out.append("%s (wants %s): %s" % (svc, rev(want) if want != "-" else "scaled to 0", verdict))
     for d in deployments:
@@ -585,7 +615,13 @@ for v in ("rolledback", "unreadable", "waiting", "done"):
         print(v)
         break' "$@") || verdict=unreadable
     case "${verdict}" in
-      done) echo "Stable (each on its expected revision, rolled out, the only deployment): ${names[*]}."; return 0 ;;
+      done)
+        if [ "${LOCK_STABLE_UNTIL:-stable}" = "healthy" ]; then
+          echo "Healthy (each on its expected revision, every task healthy, no older task left): ${names[*]}."
+        else
+          echo "Stable (each on its expected revision, rolled out, the only deployment): ${names[*]}."
+        fi
+        return 0 ;;
       rolledback) echo "::error::Not stable: ECS rolled back or failed a rollout among ${names[*]}."; cat lock-stable-report.txt; return 1 ;;
       unreadable)
         unread=$((unread + 1))
@@ -709,7 +745,8 @@ lock_finish() {  # acts on this run's record by its phase, then unlocks; a recor
       echo "The rollout began and nothing confirmed an end: every service goes back to its recorded revision."
       if ! lock_put_back "${first}"; then
         echo "::error::The put-back failed, so the key stays rolling: run cancel-release.yml in ${GITHUB_REPOSITORY} to put the services back and free it. Until cancel-release.yml exists (.github #55), the manual path: read the key with python3 .github/workspace/lock_status.py ${ENVIRONMENT}, then the founder only deletes it with the conditional delete (aws s3api delete-object --if-match <its ETag>)."; return 1
-      fi ;;
+      fi
+      echo "put-back=true" >> "${GITHUB_OUTPUT:-/dev/null}" ;;   # for the release notice
   esac
   for key in "${mine[@]}"; do
     rc=0

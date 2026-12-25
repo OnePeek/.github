@@ -21,12 +21,14 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 HOOK = "https://hooks.slack.example/services/T000/B000/s3cr3tW3bh00k"
 # The fail-open policy: the only jobs of the release workflows that may carry continue-on-error (job or step) or swallow
 # an error. Everything else in a release fails closed.
-FAIL_OPEN = {("release-ecs.yml", "finish"), ("release-ecs.yml", "build-extra"), ("release-notify.yml", "notify")}
+FAIL_OPEN = {("release-ecs.yml", "finish"), ("release-ecs.yml", "build-extra"), ("release-ecs.yml", "deploy"),
+             ("release-notify.yml", "notify")}
 # T356 S7: release-ecs.yml's notice is five steps at the end of its finish job (one job hop saved), so there only those
 # steps, and the results step that feeds them, may carry continue-on-error; the job itself fails closed.
 # T411: build-extra's lookup of a finished sandbox image (and the code it needs) falls back to the build, and its late
 # tag tree-<key> only helps the next release; its scan, signature, promote and record steps fail closed.
 FAIL_OPEN_STEPS = {("release-ecs.yml", "finish"): {"results", "notify-sha", "notify-shared", "budget-file", "budget", None},  # None: the post step
+                   ("release-ecs.yml", "deploy"): {"recheck", "live"},  # T411: the notice "live, still watching" and the check before it
                    ("release-ecs.yml", "build-extra"): {"gh-code", "lookup", "tree-tag"}}
 
 
@@ -78,6 +80,72 @@ FAILED_JOBS = [
 
 
 class Message(unittest.TestCase):
+    def test_live_still_watching(self):
+        # T411: the deploy job's notice names no end result: no RESULTS, WATCH or tag yet.
+        env = {k: v for k, v in base_env(PROGRESS="watching").items() if k not in ("RESULTS", "ROLLBACK", "WATCH", "STATUS", "STATUS_PATH")}
+        text = nr.build_message(env, jobs=[], now=NOW)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "[backend-service] 0.7.0 -> preprod: live, still watching")
+        self.assertEqual(lines[1], "commit abcdef1 | took 12m 03s")
+        self.assertIn("an alarm puts every service back", lines[2])
+        self.assertIn("the version tag comes only then", lines[2])
+        self.assertEqual(len(lines), 4)
+        for word in ("SUCCESS", "FAILED", "rolled out;"):
+            self.assertNotIn(word, text)
+        self.assertIn("SUCCESS", nr.build_message(base_env(PROGRESS=""), jobs=[], now=NOW))
+
+    def over(self, jobs=(), **extra):
+        return nr.build_message(base_env(**extra), jobs=list(jobs), now=NOW).splitlines()
+
+    EARLIER = 'the earlier "live, still watching" no longer holds: '
+    MAYBE = 'if this release said "live, still watching" earlier, that no longer holds: '
+    BACK = "every service was put back on what it ran before this release"
+    NOT_BACK = "nothing confirms that the services were put back, check the run"
+    LATE = {"RESULTS": '["success","failure","failure"]', "WATCH": "skipped", "STATUS": "skipped", "DEPLOY": "failure", "FINISH_WHEN": "healthy"}
+
+    def test_a_late_alarm_takes_the_earlier_live_back(self):
+        jobs = [{"name": "release / deploy", "conclusion": "failure", "steps": [{"name": "Watch until ECS", "conclusion": "failure"}]}]
+        lines = self.over(jobs, **self.LATE, SAID_LIVE="true", ROLLBACK="success", PUT_BACK="")
+        self.assertEqual(lines[0], "[backend-service] 0.7.0 -> preprod: ROLLED BACK")
+        self.assertEqual(lines[2:4], [self.EARLIER + self.BACK, "failed step: release / deploy / Watch until ECS"])
+        lines = self.over(jobs, **self.LATE, SAID_LIVE="true", ROLLBACK="failure", PUT_BACK="")
+        self.assertTrue(lines[0].endswith(": FAILED"))
+        self.assertEqual(lines[2], self.EARLIER + self.NOT_BACK)
+        lines = self.over(jobs, **self.LATE, SAID_LIVE="no", ROLLBACK="success", PUT_BACK="")   # it never went out
+        self.assertNotIn("no longer holds", "\n".join(lines))
+
+    def test_a_dead_deploy_machine_is_rolled_back_and_takes_the_earlier_live_back(self):
+        # Its outputs are lost: the put-back is the unlock's, and the steps it had reported say whether live went out.
+        dead = {**self.LATE, "SAID_LIVE": "", "ROLLBACK": "skipped"}
+        said = [{"name": nr.LIVE_STEP + ". One notice", "conclusion": "success"}, {"name": nr.SAID_STEP, "conclusion": "success"},
+                {"name": "Watch until ECS", "conclusion": None}]
+        job = {"name": "release / deploy", "conclusion": "failure", "steps": said}
+        lines = self.over([job], **dead, PUT_BACK="true")
+        self.assertEqual(lines[0], "[backend-service] 0.7.0 -> preprod: ROLLED BACK")
+        self.assertEqual(lines[2:4], [self.EARLIER + self.BACK, "failed step: release / deploy"])
+        lines = self.over([job], **dead, PUT_BACK="")
+        self.assertTrue(lines[0].endswith(": FAILED"))
+        self.assertEqual(lines[2], self.EARLIER + self.NOT_BACK)
+        self.assertEqual(self.over([], **dead, PUT_BACK="true")[2], self.MAYBE + self.BACK)   # no answer from the API
+        skipped = {**job, "steps": [{"name": nr.LIVE_STEP + ". One notice", "conclusion": "skipped"}]}
+        self.assertNotIn("no longer holds", "\n".join(self.over([skipped], **dead, PUT_BACK="true")))
+        stable = {**dead, "FINISH_WHEN": "stable"}
+        lines = self.over([], **stable, PUT_BACK="true")
+        self.assertTrue(lines[0].endswith(": ROLLED BACK"))
+        self.assertNotIn("no longer holds", "\n".join(lines))
+
+    def test_live_is_taken_back_only_when_it_went_out_and_did_not_hold(self):
+        text = lambda **e: "\n".join(self.over(**{"FINISH_WHEN": "healthy", "DEPLOY": "success", **e}))
+        self.assertNotIn("no longer holds", text(SAID_LIVE="true"))   # SUCCESS
+        self.assertNotIn("no longer holds", text(SAID_LIVE="true", RESULTS='["success","failure"]'))   # failed after a clean watch: still live
+        self.assertNotIn("no longer holds", text(SAID_LIVE="", DEPLOY="skipped", WATCH="skipped", RESULTS='["failure","skipped"]'))
+        smoke = {"WATCH": "skipped", "ROLLBACK": "success", "RESULTS": '["success","failure"]'}
+        self.assertIn(self.EARLIER + self.BACK, text(SAID_LIVE="true", **smoke))
+        self.assertIn(self.MAYBE + self.BACK, text(SAID_LIVE="unknown", **smoke))   # Slack gave no clear answer
+        cancelled = text(SAID_LIVE="true", WATCH="skipped", RESULTS='["success","cancelled"]', PUT_BACK="true")
+        self.assertIn(": CANCELLED\n", cancelled)
+        self.assertIn(self.EARLIER + self.BACK, cancelled)
+
     def test_success(self):
         text = nr.build_message(base_env(), jobs=[], now=NOW)
         self.assertEqual(text.splitlines(), [
@@ -261,6 +329,13 @@ class Main(unittest.TestCase):
             self.assertIn("SLACK_DEPLOYS_WEBHOOK is not set", out.stdout)
             self.assertFalse(self.log.exists())
 
+    def test_the_live_notice_reports_whether_it_was_posted(self):
+        for n, (mode, hook, progress, want) in enumerate((("ok", HOOK, "watching", "said=true\n"), ("fail", HOOK, "watching", "said=unknown\n"),
+                                                          ("ok", "", "watching", "said=no\n"), ("ok", HOOK, "", ""))):
+            out = self.tmp / ("output%d" % n)
+            self.run_main(mode=mode, hook=hook, PROGRESS=progress, GITHUB_OUTPUT=str(out))
+            self.assertEqual(out.read_text() if out.exists() else "", want)
+
     def test_a_failing_curl_is_a_warning_exit_0_and_never_shows_the_url(self):
         out = self.run_main(mode="fail")
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -433,6 +508,14 @@ class Workflows(unittest.TestCase):
         self.assertEqual(results["env"], {"NEEDS": "${{ toJSON(needs.*.result) }}", "JOB_STATUS": "${{ job.status }}"})
         self.assertEqual(env["ROLLBACK"], "${{ steps.rollback.outcome }}")
         self.assertEqual(env["WATCH"], "${{ steps.watch.outcome }}")
+        self.assertEqual(env["PUT_BACK"], "${{ steps.unlock.outputs.put-back }}")
+        self.assertEqual(env["SAID_LIVE"], "${{ needs.deploy.outputs.said-live }}")
+        self.assertEqual(env["DEPLOY"], "${{ needs.deploy.result }}")
+        self.assertEqual(env["FINISH_WHEN"], "${{ inputs.finish-when }}")
+        self.assertEqual(next(st["name"] for st in finish["steps"] if st.get("id") == "unlock"), "Release the release lock")
+        names = [st.get("name", "") for st in doc["jobs"]["deploy"]["steps"]]
+        for name in (nr.LIVE_STEP, nr.SAID_STEP):   # read back from the jobs API by name
+            self.assertEqual(sum(n.startswith(name) for n in names), 1, name)
         self.assertEqual(env["STATUS"], "${{ steps.ready.outcome }}")
         self.assertEqual(env["TAG"], "${{ steps.tag.outcome }}")
         self.assertEqual(env["TAG_NOTE"], "${{ steps.tag.outputs.note }}")

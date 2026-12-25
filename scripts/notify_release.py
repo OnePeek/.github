@@ -9,10 +9,13 @@ exact file, checked out from OnePeek/.github at the workflow's own commit. It po
     rolled out; after the bake ...: it posts to <channel> (SUCCESS of release-ecs.yml only, WATCH set; REL-FAST, RV-112)
     version tag v<version> not created: <reason>         (release-ecs.yml's tag step failed, was cancelled or left a note; RV-115)
     over budget: <stage> <took> (budget <time>); ...     (BUDGET_LINE set: the growth guard's stages, stage_budget.py; T411)
+    the earlier "live, still watching" no longer holds: ...   (it was posted and the release did not hold; T411)
     failed step: <job> / <step>                          (FAILED and ROLLED BACK only, when the jobs API says)
     <run> | <PR #n> | <commit>                           (Slack links)
 
-RESULT is ROLLED BACK (ROLLBACK=success), else CANCELLED (a needed job was cancelled), else FAILED (a needed job failed,
+With PROGRESS=watching (release-ecs.yml's deploy job, finish-when: healthy; T411) RESULT is "live, still watching" and
+one line says what is still watched; the message above still follows at the end. Else RESULT is ROLLED BACK (ROLLBACK=success), else CANCELLED (a needed job was cancelled), else ROLLED BACK (PUT_BACK=true:
+the unlock put the services back, as after a dead deploy machine), else FAILED (a needed job failed,
 or WATCH is set and is not success), else SUCCESS; the tag's result (TAG: the tag step's outcome in release-ecs.yml since T356 S7) never counts. Nothing is posted at the start of a release (the channel stays quiet).
 
 It never fails or slows a release: an unset SLACK_WEBHOOK is one ::warning:: and no post (F680: visible); a Slack error or timeout
@@ -20,8 +23,9 @@ It never fails or slows a release: an unset SLACK_WEBHOOK is one ::warning:: and
 URL is never printed or put on a command line: curl reads it from its standard input (--config -), and any output of
 curl is scrubbed of it before it is shown.
 
-Environment: SLACK_WEBHOOK, ENVIRONMENT, VERSION, RESULTS (a JSON list of the needed jobs' results, the workflow's
-`toJSON(needs.*.result)`; in release-ecs.yml's finish job, plus that job's status before its tag step), ROLLBACK, WATCH (optional), STATUS and STATUS_PATH (optional), STARTED (epoch seconds,
+Environment: PROGRESS (optional), SLACK_WEBHOOK, ENVIRONMENT, VERSION, RESULTS (a JSON list of the needed jobs' results, the workflow's
+`toJSON(needs.*.result)`; in release-ecs.yml's finish job, plus that job's status before its tag step), ROLLBACK, WATCH (optional), PUT_BACK, SAID_LIVE, DEPLOY and FINISH_WHEN
+(optional: the unlock's put-back output, the deploy job's said-live output and result, the caller's input), STATUS and STATUS_PATH (optional), STARTED (epoch seconds,
 optional), HEAD_MESSAGE (optional), ALERTS_CHANNEL (optional: the Slack channel the environment's deploy alarms post to,
 the caller's input; unset, the line says "the alerts channel"), TAG and TAG_NOTE (optional: the tag step's outcome and
 note), BUDGET_LINE (optional: stage_budget.py's output `line`), GH_TOKEN (optional, for the failed step and a missing start), and the runner's
@@ -46,6 +50,12 @@ CURL = ["curl", "--silent", "--show-error", "--fail", "--max-time", "10", "--ret
 CURL_TIMEOUT = 30  # seconds: two tries of at most 10 each, plus the retry's wait; a hung curl is killed
 API_TIMEOUT = 10
 ROLLED_OUT = "rolled out; after the bake a deploy alarm only notifies (no automatic rollback): it posts to %s"
+# T411: release-ecs.yml's deploy job with finish-when: healthy (PROGRESS=watching), before ECS's deploy-alarm bake.
+LIVE = "live, still watching"
+WATCHING = ("every service runs this release and is healthy; the deploy alarms are watched for some more minutes: an alarm "
+            "puts every service back. A second message gives the end result, and the version tag comes only then")
+# The steps of release-ecs.yml's deploy job that tell, from the jobs API, whether LIVE was posted when the job's machine died.
+LIVE_STEP, SAID_STEP = "Live, still watching", "Slack has the live notice"
 PR = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)\s*$")
 
 
@@ -63,6 +73,8 @@ def result_of(env: dict) -> str:
         return "ROLLED BACK"
     if "cancelled" in results:
         return "CANCELLED"
+    if env.get("PUT_BACK") == "true":
+        return "ROLLED BACK"
     if any(r not in ("success", "skipped") for r in results):
         return "FAILED"
     if "WATCH" in env and env["WATCH"] != "success":
@@ -128,6 +140,40 @@ def failed_step(jobs: list) -> str:
     return ""
 
 
+def said_live(env: dict, jobs: list) -> str:
+    """Whether this release posted "live, still watching": "yes", "maybe" or "no"."""
+    said = env.get("SAID_LIVE") or ""
+    if said in ("true", "no"):
+        return "yes" if said == "true" else "no"
+    if env.get("FINISH_WHEN") != "healthy" or (not said and env.get("DEPLOY") not in ("failure", "cancelled")):
+        return "no"
+    if said:   # tried, and Slack gave no clear answer
+        return "maybe"
+    # The deploy machine died with its outputs: the steps it had reported say it, when the API has them.
+    for job in jobs:
+        for step in (job.get("steps") or []) if isinstance(job, dict) else []:
+            name, conclusion = str(step.get("name", "")), step.get("conclusion")
+            if name.startswith(SAID_STEP) and conclusion == "success":
+                return "yes"
+            if name.startswith(LIVE_STEP) and conclusion == "skipped":
+                return "no"
+    return "maybe"
+
+
+def live_is_over(env: dict, jobs: list) -> str:
+    """The line that takes an earlier "live" back after a release that did not hold, or ""."""
+    put_back = env.get("ROLLBACK") == "success" or env.get("PUT_BACK") == "true"
+    if not put_back and env.get("WATCH") == "success":
+        return ""   # it failed after a clean watch: the services still run this release
+    said = said_live(env, jobs)
+    if said == "no":
+        return ""
+    return "%s no longer holds: %s" % (
+        'the earlier "%s"' % LIVE if said == "yes" else 'if this release said "%s" earlier, that' % LIVE,
+        "every service was put back on what it ran before this release" if put_back
+        else "nothing confirms that the services were put back, check the run")
+
+
 def first_start(jobs: list) -> int | None:
     starts = []
     for job in jobs:
@@ -139,9 +185,9 @@ def first_start(jobs: list) -> int | None:
 
 
 def build_message(env: dict, jobs: list | None = None, now: int | None = None) -> str:
-    result = result_of(env)
+    result = LIVE if env.get("PROGRESS") == "watching" else result_of(env)
     if jobs is None:
-        need_api = result in ("FAILED", "ROLLED BACK") or not env.get("STARTED")
+        need_api = result not in ("SUCCESS", LIVE) or not env.get("STARTED")
         jobs = api_jobs(env) if need_api else []
     now = int(time.time()) if now is None else now
     repo_full = env["GITHUB_REPOSITORY"]
@@ -162,12 +208,18 @@ def build_message(env: dict, jobs: list | None = None, now: int | None = None) -
     if env.get("STATUS") and env["STATUS"] != "skipped":  # RV-113: a failed or cancelled run never reached the check
         facts.append("%s: %s" % (escape(env.get("STATUS_PATH") or "status")[:40], escape(env["STATUS"])[:20]))
     lines.append(" | ".join(facts))
+    if result == LIVE:
+        lines.append(WATCHING)
     if result == "SUCCESS" and "WATCH" in env:
         # REL-FAST (founder 2026-11-18): the release ends at stable + smoke; ECS's deploy-alarm bake (in the rollout) is the
         # only automatic rollback. The deploy alarms stay on after it and only notify: the slack-alerts function posts them
         # to the channel infra's config names (aws-stack §10.12; preprod: #alerts-critical, RV-112), the caller's input.
         channel = (env.get("ALERTS_CHANNEL") or "").strip()
         lines.append(ROLLED_OUT % (escape(channel[:80]) if channel else "the alerts channel"))
+
+    taken_back = live_is_over(env, jobs) if result not in ("SUCCESS", LIVE) else ""
+    if taken_back:
+        lines.append(taken_back)
 
     tag, note = env.get("TAG", ""), (env.get("TAG_NOTE") or "").strip()
     if tag in ("failure", "cancelled") or note:
@@ -210,15 +262,24 @@ def post(webhook: str, text: str) -> tuple[bool, str]:
         os.unlink(body.name)
 
 
+def note_said(env: dict, said: str) -> None:
+    """The live step's output `said`: true (posted), unknown (tried, no clear answer) or no."""
+    if env.get("PROGRESS") == "watching" and env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write("said=%s\n" % said)
+
+
 def main(env: dict | None = None) -> int:
     env = dict(os.environ) if env is None else env
     webhook = env.get("SLACK_WEBHOOK", "").strip()
     try:
         if not webhook:
             print("::warning::SLACK_DEPLOYS_WEBHOOK is not set: no release notice is posted to Slack (F680: set the secret, or pass it from the caller).")
+            note_said(env, "no")
             return 0
         text = build_message(env)
         ok, said = post(webhook, text)
+        note_said(env, "true" if ok else "unknown")
         if ok:
             print("Posted the release notice to Slack:\n" + text)
         else:

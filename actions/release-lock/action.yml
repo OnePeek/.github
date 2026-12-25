@@ -59,6 +59,9 @@ outputs:
   attempt:
     description: "Mode take: the run attempt that holds the lock, empty when none does."
     value: ${{ steps.lock.outputs.attempt }}
+  put-back:
+    description: "Mode put-back: true when this call put every service back and they are stable."
+    value: ${{ steps.lock.outputs.put-back }}
 
 runs:
   using: composite

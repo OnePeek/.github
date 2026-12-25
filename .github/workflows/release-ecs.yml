@@ -31,7 +31,9 @@
 #    calls no release-ecs.yml, ends in a job calling release-notify.yml with the same secret.
 # 2. One shared notifier, scripts/notify_release.py, read from OnePeek/.github at this workflow's own commit
 #    (job.workflow_sha) by the `notify` job, last, after every other job: ONE message per release at its end (SUCCESS,
-#    FAILED, ROLLED BACK or CANCELLED), none at the start: `[<repo>] <version> -> <env>: <RESULT>`, the short commit, the
+#    FAILED, ROLLED BACK or CANCELLED), none at the start (with finish-when: healthy, T411, one more
+#    from the deploy job when every service is healthy: "live, still watching"; if the release then fails, the last
+#    notice says that it no longer holds and whether the services were put back): `[<repo>] <version> -> <env>: <RESULT>`, the short commit, the
 #    duration, the readiness result (/api/status or /sign-in), the failed job and step on a failure, and links to the run,
 #    the pull request (from the merge commit's message) and the commit. Plain text, under 3,000 characters. No notice for
 #    a dry run or a run the order check skipped (nothing was released). No notice for prod, on purpose: this workflow
@@ -42,6 +44,9 @@
 #    steps, the only fail-open job in the release workflows, listed in scripts/test_notify_release.py FAIL_OPEN); an unset
 #    secret is one ::warning:: (visible) and no post; a Slack error or timeout (curl --max-time 10, one retry) is one ::warning::. The webhook
 #    URL is never printed (a secret, masked by the runner; curl reads it from standard input; no `set -x`).
+# `finish-when: healthy` (T411, founder decision; preprod only): people are told at healthy, not after ECS's alarm bake.
+# The bake is then watched by the deploy job, on the machine it already has, with the release lock held: a late alarm, or
+# the machine dying, fails the deploy job and finish puts every service back, exactly as without it.
 # `dry-run: true` (§15) renders every task definition and checks every signature, and changes nothing.
 name: release-ecs
 
@@ -113,6 +118,10 @@ on:
         description: Allow a release triggered from refs/heads/dev. Off until the launch switch-over makes dev preprod (foundation-playbook §5.4; until launch release is preprod).
         type: boolean
         default: false
+      finish-when:
+        description: "stable (the default) or healthy (T411). healthy: the notice 'live, still watching' goes to Slack once every service runs its new revision and every task is healthy; the deploy job then waits for ECS's rollout and deploy-alarm bake with the release lock held, and an alarm still puts every service back. The version tag and the final notice come after that. Refused for prod."
+        type: string
+        default: stable
       allow-drop:
         description: Reviewed setting and secret names allowed to disappear from a service in this release (the contract step of an expand/contract change; delivery-pipelines §5 step 4). Space or comma separated; a name applies to every container.
         type: string
@@ -189,6 +198,19 @@ jobs:
             echo "::error::release-ecs never deploys prod: prod promotes the digests recorded for the merged dev commit (promote.yml)."
             exit 1
           fi
+      - name: finish-when is stable or healthy, and never healthy for prod (T411)
+        env:
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+          FINISH_WHEN: ${{ inputs.finish-when }}
+        run: |
+          case "${FINISH_WHEN}" in
+            stable) ;;
+            healthy)
+              if [ "${ENVIRONMENT_NAME}" = "prod" ]; then
+                echo "::error::finish-when: healthy is refused for prod: a prod release waits until ECS has finished its deploy-alarm bake."; exit 1
+              fi ;;
+            *) echo "::error::finish-when is '${FINISH_WHEN}'; it must be stable or healthy."; exit 1 ;;
+          esac
       - name: Deploy from dev is off until the launch switch-over (foundation-playbook §5.4)
         env:
           DEPLOY_FROM_DEV: ${{ inputs.deploy-from-dev }}
@@ -721,7 +743,7 @@ jobs:
     needs: [prepare, build, build-extra, db-bootstrap]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (inputs.extra-images == '' || inputs.dry-run || needs.build-extra.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
     runs-on: onepeek-arm64-od
-    timeout-minutes: 140   # above the sum of its step limits (135, with the promote 5 and the rollout phases 2; T356 S7): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
+    timeout-minutes: 160   # above the sum of its step limits (with the check before the notice, the notice and its record 1 each and the watch 20, T411; a named TIMEOUT_EXCEPTIONS entry): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
     permissions:
       contents: read
       id-token: write
@@ -740,7 +762,9 @@ jobs:
       previous: ${{ steps.previous.outputs.previous }}
       previous_lambda: ${{ steps.previous.outputs.previous_lambda }}
       services: ${{ steps.index.outputs.services }}
-      stable-at: ${{ steps.roll.outputs.stable-at }}
+      stable-at: ${{ steps.roll.outputs.stable-at }} # with finish-when healthy: when every service was healthy
+      # Whether "live, still watching" was posted (true, no, unknown), for the last notice; empty when the machine died.
+      said-live: ${{ steps.live.outcome == 'skipped' && 'no' || steps.live.outputs.said || 'unknown' }}
     steps:
       - name: This run attempt holds the release lock (a re-run of only some jobs does not)
         env:
@@ -761,7 +785,7 @@ jobs:
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v2.6.5
-      - name: OnePeek/.github at this workflow's commit (the release lock and scripts/image_identity.py)
+      - name: OnePeek/.github at this workflow's commit (the release lock, scripts/image_identity.py and the notifier)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: OnePeek/.github
@@ -770,6 +794,7 @@ jobs:
           sparse-checkout: |
             actions/release-lock
             scripts/image_identity.py
+            scripts/notify_release.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Promote the image (signature and tree label checked again, release tag sha-<12> on the same manifest, SSM record)
@@ -1153,6 +1178,8 @@ jobs:
           # Decision 1485 (T356 S7): poll describe-services every 10 s, not 15, so a finished order is seen sooner. The
           # rollout itself (health checks, drain, ECS's alarm bake) is onepeek-infra's settings.
           LOCK_STABLE_POLL_SECONDS: "10"
+          # T411: healthy ends each order's wait before ECS's alarm bake; the watch step below then waits for the rest.
+          LOCK_STABLE_UNTIL: ${{ inputs.finish-when == 'healthy' && 'healthy' || 'stable' }}
           SIGNING_KEY: ${{ inputs.signing-key }}
           VERSION: "" # the version tag is added only on promotion to prod (playbook §5.2)
           ORDERS: ${{ steps.index.outputs.groups }}
@@ -1244,6 +1271,7 @@ jobs:
                   doc["tags"] = [t for t in doc.get("tags", []) if t["key"] not in tags] + [{"key": k, "value": v} for k, v in sorted(tags.items())]
                   json.dump(doc, open(path, "w"))'
           if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: rendered ${count} task definitions; signature verified."; exit 0; fi
+          expected=""   # every order's services and revisions, for the watch step (finish-when healthy)
           roll_end=$((SECONDS + 2400))   # every order together within 40 minutes (the step's limit is 45), each at most 25 (F661)
           while read -r group <&3; do
             expect=""   # <service>=<the revision just registered>, what rollout_wait checks each service runs
@@ -1253,56 +1281,22 @@ jobs:
               echo "${svc} -> ${arn##*/}"
               expect="${expect} ${svc}=${arn}"
             done
+            expected="${expected}${expect}"
             cap=$((roll_end - SECONDS)); if [ "${cap}" -gt 1500 ]; then cap=1500; fi; if [ "${cap}" -lt 60 ]; then cap=60; fi
             # shellcheck disable=SC2086
             if ! rollout_wait "${cap}" ${expect}; then
               echo "::error::The order ${group} did not become stable (its rollout state and events are above)."; exit 1
             fi
           done 3< groups.txt
+          echo "expected=${expected# }" >> "$GITHUB_OUTPUT"
           echo "stable-at=$(date +%s)" >> "$GITHUB_OUTPUT"   # merge-to-running time in the notice (delivery-pipelines §12, §14)
-      - name: The ECS rollout phases (task started, healthy, old task stopped) from the service events, in the run summary
-        # T356 S7: the numbers behind the rollout wait (plan Q3). Read-only and after the roll, whatever its result.
-        if: ${{ always() && !inputs.dry-run && steps.roll.outcome != 'skipped' }}
-        timeout-minutes: 2
-        env:
-          SERVICES: ${{ steps.index.outputs.services }}
-        run: |
-          set +e   # a summary only: it never fails or rolls back a release
-          for svc in $(printf '%s' "${SERVICES:-[]}" | python3 -c "import json,sys;print(' '.join(json.load(sys.stdin)))"); do
-            aws ecs describe-services --cluster "${NAME}" --services "${svc}" --output json > "events-${svc}.json" || continue
-          done
-          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import glob, json, re
-          kinds = [("task started", re.compile(r"has started \d+ tasks?")), ("healthy", re.compile(r"registered \d+ targets?|reached a steady state|deployment .* completed")),
-                   ("old task stopped", re.compile(r"has stopped \d+ running tasks?|deregistered \d+ targets?"))]
-          print("\nECS rollout phases (oldest first; ECS service events):\n")
-          print("| service | time (UTC) | phase | event |\n|---|---|---|---|")
-          for path in sorted(glob.glob("events-*.json")):
-              svc = path[len("events-"):-len(".json")]
-              try:
-                  service = json.load(open(path))["services"][0]
-              except (OSError, ValueError, IndexError, KeyError):
-                  continue
-              start = min((d.get("createdAt") or "" for d in service.get("deployments") or [] if d.get("status") == "PRIMARY"), default="")
-              rows = []
-              for event in service.get("events") or []:
-                  at, message = str(event.get("createdAt", "")), str(event.get("message", ""))
-                  if start and at < start:
-                      continue
-                  phase = next((name for name, pattern in kinds if pattern.search(message)), "")
-                  if phase:
-                      rows.append((at, phase, message.replace("|", "/")[:160]))
-              for at, phase, message in sorted(rows):
-                  print("| %s | %s | %s | %s |" % (svc, at[:19].replace("T", " "), phase, message))
-          PY
-          exit 0
-      - name: A fresh role session for the lambda and ops steps (F668, RV-111 S3)
+      - name: A fresh role session for the lambda and ops steps and the watch (F668, RV-111 S3)
         # The session minted before the record covers the record (5) and the rollout (45); the lambda step (10) and the ops
         # step (10) after them would bring the stretch to 70 minutes, past the 1-hour session. A second fresh session (same
         # role, OIDC) here keeps every stretch between mints under an hour (scripts/test_release_ecs.py). It runs exactly
-        # when either step runs.
+        # when either step or the watch (20, T411) runs.
         timeout-minutes: 2
-        if: ${{ inputs.image == 'backend' || (!inputs.dry-run && contains(inputs.extra-images, 'sandbox')) }}
+        if: ${{ inputs.image == 'backend' || (!inputs.dry-run && contains(inputs.extra-images, 'sandbox')) || (!inputs.dry-run && inputs.finish-when == 'healthy') }}
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
@@ -1414,6 +1408,111 @@ jobs:
           arn=$(aws ecs register-task-definition --cli-input-json file://ops.json --query taskDefinition.taskDefinitionArn --output text)
           aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/backend/one_off/ops" --type String --overwrite --value "${arn}" >/dev/null
           echo "Registered ${arn##*/} (not run)."
+      - name: Every service is still healthy, checked once more right before the notice (finish-when healthy only)
+        id: recheck
+        # T411: each order was checked when it finished, and an earlier one can have rolled back or lost a task while a
+        # later order, the sandbox or ops ran. One look at every service, side by side. Not clean, or not readable: no
+        # "live" goes out and the release goes on as without finish-when: healthy (the watch below judges it).
+        if: ${{ !inputs.dry-run && inputs.finish-when == 'healthy' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          EXPECTED: ${{ steps.roll.outputs.expected }}
+          LOCK_STABLE_UNTIL: healthy
+          LOCK_STABLE_SEEN: all   # the rollout step saw every expected revision PRIMARY
+        run: |
+          . _gh/actions/release-lock/lock.sh
+          for arg in ${EXPECTED}; do
+            (
+              mkdir -p "recheck/${arg%%=*}"; cd "recheck/${arg%%=*}"   # rollout_wait keeps its files in the current folder
+              if rollout_wait 0 "${arg}" > said.txt 2>&1; then touch clean; fi
+            ) &
+          done
+          wait
+          live=true
+          if [ -z "${EXPECTED}" ]; then live=false; fi
+          for arg in ${EXPECTED}; do
+            sed 's/::error:://' "recheck/${arg%%=*}/said.txt" || true   # not an error of the release: the watch judges it
+            if [ ! -e "recheck/${arg%%=*}/clean" ]; then live=false; fi
+          done
+          if [ "${live}" != "true" ]; then
+            echo "::warning::Not every service is healthy right before the notice, or ECS could not be read: no 'live, still watching' goes out; the release goes on and its last notice gives the result."
+          fi
+          echo "live=${live}" >> "$GITHUB_OUTPUT"
+      - name: Live, still watching. One notice to Slack once every service is healthy (finish-when healthy only)
+        id: live
+        # T411: everything this release rolls is live here (services healthy, sandbox alias, ops). Fail-open like the final
+        # notice: a Slack hiccup never fails a release.
+        if: ${{ !inputs.dry-run && inputs.finish-when == 'healthy' && steps.recheck.outputs.live == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PROGRESS: watching
+          SLACK_WEBHOOK: ${{ secrets.SLACK_DEPLOYS_WEBHOOK }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          STARTED: ${{ needs.prepare.outputs.started }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: python3 -I _gh/scripts/notify_release.py
+      - name: Slack has the live notice
+        # The run's own record that it was posted: when this machine dies its outputs are lost, and the last notice, which
+        # must then take "live" back, reads this step from the jobs API (scripts/notify_release.py).
+        if: ${{ steps.live.outputs.said == 'true' }}
+        timeout-minutes: 1
+        run: echo "Posted; the last notice takes it back if the release fails from here on."
+      - name: Watch until ECS has finished every rollout and its deploy-alarm bake (finish-when healthy only)
+        # T411: the same wait the rollout step does without finish-when: healthy, only after the notice. It stays in this
+        # job, so it costs no extra machine, the release lock stays held in phase rolling, and a late alarm (ECS rolls
+        # that service back) or a dead machine is a failed deploy job: finish then puts EVERY service back, as always.
+        id: bake
+        if: ${{ !inputs.dry-run && inputs.finish-when == 'healthy' }}
+        timeout-minutes: 20   # its wait 18; the bake measured on preprod is under 6 minutes after healthy
+        env:
+          EXPECTED: ${{ steps.roll.outputs.expected }}
+          LOCK_STABLE_SEEN: all   # the rollout step saw every expected revision PRIMARY
+        run: |
+          . _gh/actions/release-lock/lock.sh
+          if [ -z "${EXPECTED}" ]; then echo "::error::The rollout named no revision to watch."; exit 1; fi
+          # shellcheck disable=SC2086
+          if ! rollout_wait 1080 ${EXPECTED}; then
+            echo "::error::A service did not stay up after it was healthy (its rollout state and events are above): every service is put back."; exit 1
+          fi
+      - name: The ECS rollout phases (task started, healthy, old task stopped) from the service events, in the run summary
+        # T356 S7: the numbers behind the rollout wait (plan Q3). Read-only and last, whatever the results before it, so
+        # it also shows the end of the watch (T411).
+        if: ${{ always() && !inputs.dry-run && steps.roll.outcome != 'skipped' }}
+        timeout-minutes: 2
+        env:
+          SERVICES: ${{ steps.index.outputs.services }}
+        run: |
+          set +e   # a summary only: it never fails or rolls back a release
+          for svc in $(printf '%s' "${SERVICES:-[]}" | python3 -c "import json,sys;print(' '.join(json.load(sys.stdin)))"); do
+            aws ecs describe-services --cluster "${NAME}" --services "${svc}" --output json > "events-${svc}.json" || continue
+          done
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json, re
+          kinds = [("task started", re.compile(r"has started \d+ tasks?")), ("healthy", re.compile(r"registered \d+ targets?|reached a steady state|deployment .* completed")),
+                   ("old task stopped", re.compile(r"has stopped \d+ running tasks?|deregistered \d+ targets?"))]
+          print("\nECS rollout phases (oldest first; ECS service events):\n")
+          print("| service | time (UTC) | phase | event |\n|---|---|---|---|")
+          for path in sorted(glob.glob("events-*.json")):
+              svc = path[len("events-"):-len(".json")]
+              try:
+                  service = json.load(open(path))["services"][0]
+              except (OSError, ValueError, IndexError, KeyError):
+                  continue
+              start = min((d.get("createdAt") or "" for d in service.get("deployments") or [] if d.get("status") == "PRIMARY"), default="")
+              rows = []
+              for event in service.get("events") or []:
+                  at, message = str(event.get("createdAt", "")), str(event.get("message", ""))
+                  if start and at < start:
+                      continue
+                  phase = next((name for name, pattern in kinds if pattern.search(message)), "")
+                  if phase:
+                      rows.append((at, phase, message.replace("|", "/")[:160]))
+              for at, phase, message in sorted(rows):
+                  print("| %s | %s | %s | %s |" % (svc, at[:19].replace("T", " "), phase, message))
+          PY
+          exit 0
 
   finish:
     # Rows 7 to 11 and the unlock in one job (REL-FAST-2: verify and finish were two jobs on the same runner class and
@@ -1781,6 +1880,7 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: ${{ github.event.repository.name }}-${{ github.run_id }}
       - name: Release the release lock
+        id: unlock
         # By the record's phase, never by cancelled() (playbook §5.4a "Rollback on cancel"): locked or done, unlock;
         # migrating, wait for the task to stop (never stop it), then unlock; rolling, put every service back on its
         # recorded revision and unlock only when that succeeded. It reads what to undo from the record, never from the
@@ -1951,6 +2051,11 @@ jobs:
           RESULTS: ${{ steps.results.outputs.results }}
           ROLLBACK: ${{ steps.rollback.outcome }}
           WATCH: ${{ steps.watch.outcome }}
+          # T411: the put-back of a release whose deploy machine died, and whether an earlier "live" must be taken back.
+          PUT_BACK: ${{ steps.unlock.outputs.put-back }}
+          SAID_LIVE: ${{ needs.deploy.outputs.said-live }}
+          DEPLOY: ${{ needs.deploy.result }}
+          FINISH_WHEN: ${{ inputs.finish-when }}
           STATUS: ${{ steps.ready.outcome }}
           STATUS_PATH: ${{ inputs.image == 'backend' && '/api/status' || '/sign-in' }}
           STARTED: ${{ needs.prepare.outputs.started }}
