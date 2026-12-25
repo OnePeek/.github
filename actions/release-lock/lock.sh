@@ -521,6 +521,8 @@ rollout_wait() {  # rollout_wait <cap seconds> <service>=<expected revision[@dep
   # service without a health check, is not healthy: the service is waited for until stable, as without the setting. The
   # caller must then wait again until stable, with LOCK_STABLE_SEEN=all: every expected revision was seen PRIMARY, so
   # another PRIMARY is a rollback by ECS even when it happened between the two waits.
+  # Both together (T411) are the check right before "live" is said: then a service ECS calls COMPLETED must show its
+  # tasks RUNNING and HEALTHY too, because rolloutState stays COMPLETED when a task dies after the rollout.
   local tasks
   local cap="$1" end unread=0 arg verdict names=()
   shift
@@ -587,7 +589,9 @@ for arg in sys.argv[1:]:
     else:
         steady = state == "COMPLETED" if state else primary.get("runningCount") == primary.get("desiredCount")
         verdict = "done" if steady and len(deployments) == 1 else "waiting"
-        if verdict == "waiting" and os.environ.get("LOCK_STABLE_UNTIL") == "healthy" and not dep_id:
+        healthy = os.environ.get("LOCK_STABLE_UNTIL") == "healthy" and not dep_id
+        again = healthy and os.environ.get("LOCK_STABLE_SEEN") == "all"
+        if healthy and (again or verdict == "waiting"):
             try:
                 tasks = json.load(open("lock-stable-tasks_%s.json" % svc))["tasks"]
             except Exception:
@@ -596,6 +600,8 @@ for arg in sys.argv[1:]:
             older = sum(d.get("runningCount") or 0 for d in deployments if d is not primary)
             if primary.get("desiredCount") and len(good) >= primary["desiredCount"] and not older:
                 verdict = "done"
+            elif again and primary.get("desiredCount"):
+                verdict = "waiting"   # COMPLETED, but a task is gone or not healthy
     verdicts.append(verdict)
     out.append("%s (wants %s): %s" % (svc, rev(want) if want != "-" else "scaled to 0", verdict))
     for d in deployments:
@@ -739,7 +745,8 @@ lock_finish() {  # acts on this run's record by its phase, then unlocks; a recor
       echo "The rollout began and nothing confirmed an end: every service goes back to its recorded revision."
       if ! lock_put_back "${first}"; then
         echo "::error::The put-back failed, so the key stays rolling: run cancel-release.yml in ${GITHUB_REPOSITORY} to put the services back and free it. Until cancel-release.yml exists (.github #55), the manual path: read the key with python3 .github/workspace/lock_status.py ${ENVIRONMENT}, then the founder only deletes it with the conditional delete (aws s3api delete-object --if-match <its ETag>)."; return 1
-      fi ;;
+      fi
+      echo "put-back=true" >> "${GITHUB_OUTPUT:-/dev/null}" ;;   # for the release notice
   esac
   for key in "${mine[@]}"; do
     rc=0

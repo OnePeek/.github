@@ -618,6 +618,7 @@ class Finish(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             self.assertEqual(out.keys, {})
             self.assertNotIn("update-service", out.calls)
+            self.assertNotIn("put-back=", out.output)
 
     def test_migrating_waits_for_the_task_never_stops_it_and_keeps_the_key_while_it_runs(self):
         held = mine("migrating", migrate_task=TASK)
@@ -643,6 +644,7 @@ class Finish(unittest.TestCase):
         self.assertIn("aws lambda update-alias --function-name onepeek-preprod-sandbox-parse --name live --function-version 7", out.calls)
         self.assertIn("gh issue create --repo OnePeek/backend-service", out.calls)
         self.assertEqual(out.keys, {})
+        self.assertIn("put-back=true\n", out.output)   # the release notice says so (T411)
 
     def test_a_failed_put_back_keeps_the_key_rolling_and_names_cancel_release(self):
         held = mine("rolling", previous=PREV)
@@ -651,6 +653,7 @@ class Finish(unittest.TestCase):
             self.assertEqual(out.returncode, 1)
             self.assertIn("cancel-release.yml", out.stdout)
             self.assertEqual(out.keys, {BACKEND: held})
+            self.assertNotIn("put-back=", out.output)
 
     def test_it_matches_run_id_and_run_attempt_when_the_token_output_is_lost(self):
         out = self.finish(mine("rolling", previous=PREV), LOCK_TOKEN="")
@@ -965,7 +968,7 @@ class SameLockEverywhere(unittest.TestCase):
                         callers.setdefault(name, []).append((job, "source"))
         self.assertEqual(callers, {
             "release-ecs": [("prepare", "take"), ("deploy", "source"), ("deploy", "source"), ("deploy", "source"),
-                            ("deploy", "source"),   # the watch after healthy (T411)
+                            ("deploy", "source"), ("deploy", "source"),   # the check before the live notice and the watch after it (T411)
                             ("finish", "source"), ("finish", "phase"), ("finish", "put-back")],
             "operate": [("lock", "take"), ("operate", "source"), ("unlock", "put-back")],
             "release-lock": [("lock", "source")]})

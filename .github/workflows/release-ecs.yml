@@ -32,7 +32,8 @@
 # 2. One shared notifier, scripts/notify_release.py, read from OnePeek/.github at this workflow's own commit
 #    (job.workflow_sha) by the `notify` job, last, after every other job: ONE message per release at its end (SUCCESS,
 #    FAILED, ROLLED BACK or CANCELLED), none at the start (with finish-when: healthy, T411, one more
-#    from the deploy job when every service is healthy: "live, still watching"): `[<repo>] <version> -> <env>: <RESULT>`, the short commit, the
+#    from the deploy job when every service is healthy: "live, still watching"; if the release then fails, the last
+#    notice says that it no longer holds and whether the services were put back): `[<repo>] <version> -> <env>: <RESULT>`, the short commit, the
 #    duration, the readiness result (/api/status or /sign-in), the failed job and step on a failure, and links to the run,
 #    the pull request (from the merge commit's message) and the commit. Plain text, under 3,000 characters. No notice for
 #    a dry run or a run the order check skipped (nothing was released). No notice for prod, on purpose: this workflow
@@ -742,7 +743,7 @@ jobs:
     needs: [prepare, build, build-extra, db-bootstrap]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (inputs.extra-images == '' || inputs.dry-run || needs.build-extra.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
     runs-on: onepeek-arm64-od
-    timeout-minutes: 160   # above the sum of its step limits (with the notice 1 and the watch 20, T411; a named TIMEOUT_EXCEPTIONS entry): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
+    timeout-minutes: 160   # above the sum of its step limits (with the check before the notice, the notice and its record 1 each and the watch 20, T411; a named TIMEOUT_EXCEPTIONS entry): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
     permissions:
       contents: read
       id-token: write
@@ -762,6 +763,8 @@ jobs:
       previous_lambda: ${{ steps.previous.outputs.previous_lambda }}
       services: ${{ steps.index.outputs.services }}
       stable-at: ${{ steps.roll.outputs.stable-at }} # with finish-when healthy: when every service was healthy
+      # Whether "live, still watching" was posted (true, no, unknown), for the last notice; empty when the machine died.
+      said-live: ${{ steps.live.outcome == 'skipped' && 'no' || steps.live.outputs.said || 'unknown' }}
     steps:
       - name: This run attempt holds the release lock (a re-run of only some jobs does not)
         env:
@@ -1405,11 +1408,42 @@ jobs:
           arn=$(aws ecs register-task-definition --cli-input-json file://ops.json --query taskDefinition.taskDefinitionArn --output text)
           aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/backend/one_off/ops" --type String --overwrite --value "${arn}" >/dev/null
           echo "Registered ${arn##*/} (not run)."
+      - name: Every service is still healthy, checked once more right before the notice (finish-when healthy only)
+        id: recheck
+        # T411: each order was checked when it finished, and an earlier one can have rolled back or lost a task while a
+        # later order, the sandbox or ops ran. One look at every service, side by side. Not clean, or not readable: no
+        # "live" goes out and the release goes on as without finish-when: healthy (the watch below judges it).
+        if: ${{ !inputs.dry-run && inputs.finish-when == 'healthy' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          EXPECTED: ${{ steps.roll.outputs.expected }}
+          LOCK_STABLE_UNTIL: healthy
+          LOCK_STABLE_SEEN: all   # the rollout step saw every expected revision PRIMARY
+        run: |
+          . _gh/actions/release-lock/lock.sh
+          for arg in ${EXPECTED}; do
+            (
+              mkdir -p "recheck/${arg%%=*}"; cd "recheck/${arg%%=*}"   # rollout_wait keeps its files in the current folder
+              if rollout_wait 0 "${arg}" > said.txt 2>&1; then touch clean; fi
+            ) &
+          done
+          wait
+          live=true
+          if [ -z "${EXPECTED}" ]; then live=false; fi
+          for arg in ${EXPECTED}; do
+            sed 's/::error:://' "recheck/${arg%%=*}/said.txt" || true   # not an error of the release: the watch judges it
+            if [ ! -e "recheck/${arg%%=*}/clean" ]; then live=false; fi
+          done
+          if [ "${live}" != "true" ]; then
+            echo "::warning::Not every service is healthy right before the notice, or ECS could not be read: no 'live, still watching' goes out; the release goes on and its last notice gives the result."
+          fi
+          echo "live=${live}" >> "$GITHUB_OUTPUT"
       - name: Live, still watching. One notice to Slack once every service is healthy (finish-when healthy only)
         id: live
         # T411: everything this release rolls is live here (services healthy, sandbox alias, ops). Fail-open like the final
         # notice: a Slack hiccup never fails a release.
-        if: ${{ !inputs.dry-run && inputs.finish-when == 'healthy' }}
+        if: ${{ !inputs.dry-run && inputs.finish-when == 'healthy' && steps.recheck.outputs.live == 'true' }}
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -1419,6 +1453,12 @@ jobs:
           STARTED: ${{ needs.prepare.outputs.started }}
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
         run: python3 -I _gh/scripts/notify_release.py
+      - name: Slack has the live notice
+        # The run's own record that it was posted: when this machine dies its outputs are lost, and the last notice, which
+        # must then take "live" back, reads this step from the jobs API (scripts/notify_release.py).
+        if: ${{ steps.live.outputs.said == 'true' }}
+        timeout-minutes: 1
+        run: echo "Posted; the last notice takes it back if the release fails from here on."
       - name: Watch until ECS has finished every rollout and its deploy-alarm bake (finish-when healthy only)
         # T411: the same wait the rollout step does without finish-when: healthy, only after the notice. It stays in this
         # job, so it costs no extra machine, the release lock stays held in phase rolling, and a late alarm (ECS rolls
@@ -1840,6 +1880,7 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: ${{ github.event.repository.name }}-${{ github.run_id }}
       - name: Release the release lock
+        id: unlock
         # By the record's phase, never by cancelled() (playbook §5.4a "Rollback on cancel"): locked or done, unlock;
         # migrating, wait for the task to stop (never stop it), then unlock; rolling, put every service back on its
         # recorded revision and unlock only when that succeeded. It reads what to undo from the record, never from the
@@ -2010,6 +2051,11 @@ jobs:
           RESULTS: ${{ steps.results.outputs.results }}
           ROLLBACK: ${{ steps.rollback.outcome }}
           WATCH: ${{ steps.watch.outcome }}
+          # T411: the put-back of a release whose deploy machine died, and whether an earlier "live" must be taken back.
+          PUT_BACK: ${{ steps.unlock.outputs.put-back }}
+          SAID_LIVE: ${{ needs.deploy.outputs.said-live }}
+          DEPLOY: ${{ needs.deploy.result }}
+          FINISH_WHEN: ${{ inputs.finish-when }}
           STATUS: ${{ steps.ready.outcome }}
           STATUS_PATH: ${{ inputs.image == 'backend' && '/api/status' || '/sign-in' }}
           STARTED: ${{ needs.prepare.outputs.started }}
