@@ -7,9 +7,9 @@
 # this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml; beside it
 # build-extra, the sandbox image, only when the caller names extra-images), db-bootstrap (backend only;
 # a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, assets, the
-# rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
-# check; then, always, the deployment record and the unlock; one job since REL-FAST-2; after it, in the same job since
-# T356 S7, the API client and the version tag after a clean release, and the notice).
+# rollout, the ops registration, then smoke, one deploy-alarm check, the unlock and the notice), publish (after a healthy
+# release only: the version tag, the API client and the deployment record). put-back runs instead of publish, on another
+# machine, after any other end: it restores every service from the lock record and frees the lock (T411).
 # Nobody deploys from a laptop.
 # Every preprod artefact is keyed on the commit, sha-<12> (foundation-playbook §5.2, decision 159): the image tag, the
 # web-assets folder, the SSM release record and the task-definition tags. T356 S7 (decision 1498): the image's release
@@ -17,8 +17,8 @@
 # tree image); the task-definition `commit` tag, which the order check reads, is always the release commit. The version (the next version after the latest
 # v* tag reachable from the commit, by release-tag.yml's rule; v0.1.0 when none; REL-AUTOTAG, founder 2026-11-18) is
 # image metadata, the stable API client version and the notices; after a successful release (clean rollout, smoke and
-# alarm check) the finish job's tag step tags the released commit v<version> in the caller repo (contents: write), never after a failed
-# or rolled-back run. Until launch the release is the promotion, so the backend's finish job publishes
+# alarm check) the publish job's tag step tags the released commit v<version> in the caller repo (contents: write), never after a failed
+# or rolled-back run. Until launch the release is the promotion, so the backend's publish job publishes
 # @onepeek/api-client@<version> under latest (T112); the GitHub release stays with promote.yml (UC-DEL-003).
 #
 # Provisional (delivery-pipelines §16 "Decided before building"): ARM64 images are built with QEMU on GitHub's
@@ -30,16 +30,17 @@
 #    secret; a caller passes `SLACK_DEPLOYS_WEBHOOK: ${{ secrets.SLACK_DEPLOYS_WEBHOOK }}`. The infra release, which
 #    calls no release-ecs.yml, ends in a job calling release-notify.yml with the same secret.
 # 2. One shared notifier, scripts/notify_release.py, read from OnePeek/.github at this workflow's own commit
-#    (job.workflow_sha) by the `notify` job, last, after every other job: ONE message per release at its end (SUCCESS,
+#    (job.workflow_sha): ONE message per release at its end, from deploy (SUCCESS) or put-back (SUCCESS,
 #    FAILED, ROLLED BACK or CANCELLED), none at the start: `[<repo>] <version> -> <env>: <RESULT>`, the short commit, the
 #    duration, the readiness result (/api/status or /sign-in), the failed job and step on a failure, and links to the run,
-#    the pull request (from the merge commit's message) and the commit. Plain text, under 3,000 characters. No notice for
+#    the pull request (from the merge commit's message) and the commit. Plain text, under 3,000 characters.
+#    A publish that fails after the SUCCESS message sends one more. No notice for
 #    a dry run or a run the order check skipped (nothing was released). No notice for prod, on purpose: this workflow
-#    refuses prod (prod is promote-only, promote.yml), so the job's `environment != 'prod'` only keeps that refused run
+#    refuses prod (prod is promote-only, promote.yml), so put-back's `environment != 'prod'` only keeps that refused run
 #    quiet; prod notices come with promote.yml at launch (RV-108, F650).
-# 3. It never fails or slows a release: the job runs on our small class like every job here (F680, F694: a GitHub-hosted
-#    job is not even started once the account's Actions minutes run out, and is then red), seconds long, `continue-on-error` (job and
-#    steps, the only fail-open job in the release workflows, listed in scripts/test_notify_release.py FAIL_OPEN); an unset
+# 3. It never fails or slows a release: the steps run in jobs of our own class (F680, F694: a GitHub-hosted
+#    job is not even started once the account's Actions minutes run out, and is then red), seconds long, `continue-on-error` (the
+#    only fail-open steps in the release workflows, listed in scripts/test_notify_release.py FAIL_OPEN); an unset
 #    secret is one ::warning:: (visible) and no post; a Slack error or timeout (curl --max-time 10, one retry) is one ::warning::. The webhook
 #    URL is never printed (a secret, masked by the runner; curl reads it from standard input; no `set -x`).
 # `dry-run: true` (§15) renders every task definition and checks every signature, and changes nothing.
@@ -128,7 +129,7 @@ on:
         description: The agents' GitHub App private key (with AGENTS_APP_CLIENT_ID). Required.
         required: true
       SLACK_DEPLOYS_WEBHOOK:
-        description: The #deploys incoming webhook (the organisation secret of the same name). Optional; unset, the Slack notice step of finish posts nothing and says so in a notice.
+        description: The #deploys incoming webhook (the organisation secret of the same name). Optional; unset, the Slack notice steps post nothing and says so in a notice.
         required: false
 
 permissions: {}
@@ -155,7 +156,7 @@ jobs:
     # The release lock of this image's scope (foundation-playbook §5.4a; UC-DEL-001; E5), taken by the first step of the
     # first job, before any build: locks/release.json and locks/<scope>.json, try-or-release, waiting holding nothing.
     # No `concurrency` group: GitHub keeps one pending run per group and cancels the older one (playbook §5.1 step 7).
-    # The finish job ends it by its phase, always. Then the order check: a release of a commit older than what runs is a
+    # deploy frees it after a healthy release, put-back after any other end. Then the order check: a release of a commit older than what runs is a
     # skip. Then row 1, the version. Its limit is the wait cap (120) plus 15 (a named TIMEOUT_EXCEPTIONS entry, §5.4a).
     runs-on: onepeek-arm64-od
     timeout-minutes: 142   # the wait cap 120, 15 for its short steps, 2 + 5 for the image lookup (T356 S7)
@@ -620,14 +621,17 @@ jobs:
     # Rows 5, 6 and 6b (and UC-DEL-005's assets) in one job, each a step with its own time limit: migrate (backend), the
     # web assets (web), the rollout, then the ops registration (backend; migrate is registered by its own step,
     # db-bootstrap by infra's db-bootstrap workflow, 4b, and db-rotate only by ci-apply). A failed step stops every step
-    # after it, as a failed job stopped the jobs after it; the finish job rolls back once `previous` is recorded.
+    # after it, as a failed job stopped the jobs after it; the put-back job restores every service once phase rolling is recorded.
     needs: [prepare, build, build-extra, db-bootstrap]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (inputs.extra-images == '' || inputs.dry-run || needs.build-extra.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
     runs-on: onepeek-arm64-od
-    timeout-minutes: 140   # above the sum of its step limits (135, with the promote 5 and the rollout phases 2; T356 S7): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
-    permissions:
+    # Its limited steps are 144 (migrate and the web assets never run in one release) and the rest is short. A job timeout
+    # or a lost machine ends it as cancelled or failed, and put-back handles both. A named TIMEOUT_EXCEPTIONS entry.
+    timeout-minutes: 150
+    permissions: # it holds the AWS deploy role, so it writes nothing to GitHub (decision 1597)
       contents: read
       id-token: write
+      actions: read # the growth guard reads this run's job times
     env:
       # The image prepare found (tree-<tree>, verified) or the build job pushed; the promote step checks it again, tags
       # it sha-<12 of its own commit> and records it before anything renders it (T356 S7).
@@ -640,8 +644,6 @@ jobs:
       COMMIT: ${{ needs.prepare.outputs.commit }}
       IMAGE_COMMIT: ${{ needs.prepare.outputs.image-commit }}
     outputs:
-      previous: ${{ steps.previous.outputs.previous }}
-      previous_lambda: ${{ steps.previous.outputs.previous_lambda }}
       services: ${{ steps.index.outputs.services }}
       stable-at: ${{ steps.roll.outputs.stable-at }}
     steps:
@@ -664,7 +666,7 @@ jobs:
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v2.6.5
-      - name: OnePeek/.github at this workflow's commit (the release lock and scripts/image_identity.py)
+      - name: OnePeek/.github at this workflow's commit (the release lock and the scripts of this job, before anything changes)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: OnePeek/.github
@@ -673,6 +675,8 @@ jobs:
           sparse-checkout: |
             actions/release-lock
             scripts/image_identity.py
+            scripts/notify_release.py
+            scripts/stage_budget.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Promote the image (signature and tree label checked again, release tag sha-<12> on the same manifest, SSM record)
@@ -877,7 +881,7 @@ jobs:
           print("services=" + json.dumps(names))
           PY
       - name: E7. The services file must only name services the image can run (backend only)
-        timeout-minutes: 10
+        timeout-minutes: 5
         id: e7
         if: ${{ inputs.image == 'backend' }}
         env:
@@ -987,7 +991,7 @@ jobs:
           print("daemon-tags=" + json.dumps({s: v for s, v in daemon_tags.items() if s not in skipped}))
           PY
       - name: The gateway routes (backend only, additive within a release; the gateway reloads within 30 s)
-        timeout-minutes: 5
+        timeout-minutes: 3
         if: ${{ inputs.image == 'backend' && !inputs.dry-run }}
         run: |
           # `app api routes` reads the same services file the release read above (platform/api.md §16 `--services-file`).
@@ -1045,10 +1049,8 @@ jobs:
           json.dump({"previous": prev, "previous_lambda": lam}, open("previous.json", "w"))
           PY
           # Phase rolling, with previous and previous_lambda, before the first update-service (playbook §5.4a): from here
-          # on finish puts every service back unless verify records an end. A failed write means this run has lost the key.
+          # on put-back puts every service back unless this job records an end. A failed write means this run has lost the key.
           if [ "${DRY_RUN}" != "true" ]; then lock_write_phase rolling "$(cat previous.json)" || exit 1; fi
-          echo "previous=$(python3 -c 'import json;print(json.dumps(json.load(open("previous.json"))["previous"]))')" >> "$GITHUB_OUTPUT"
-          echo "previous_lambda=$(python3 -c 'import json;print(json.dumps(json.load(open("previous.json"))["previous_lambda"]))')" >> "$GITHUB_OUTPUT"
       - name: Verify, render, register and update each order's services in parallel, waiting for each order to be stable
         id: roll
         timeout-minutes: 45   # each order's rollout and deploy-alarm bake up to 25 minutes, all orders within 40 (F661)
@@ -1199,13 +1201,11 @@ jobs:
                   print("| %s | %s | %s | %s |" % (svc, at[:19].replace("T", " "), phase, message))
           PY
           exit 0
-      - name: A fresh role session for the lambda and ops steps (F668, RV-111 S3)
-        # The session minted before the record covers the record (5) and the rollout (45); the lambda step (10) and the ops
-        # step (10) after them would bring the stretch to 70 minutes, past the 1-hour session. A second fresh session (same
-        # role, OIDC) here keeps every stretch between mints under an hour (scripts/test_release_ecs.py). It runs exactly
-        # when either step runs.
+      - name: A fresh role session for the steps after the rollout (F668, RV-111 S3)
+        # The session minted before the record covers the record (5) and the rollout (45). The steps after them (lambda, ops,
+        # smoke, watch and the lock) may take 55 more, so they get their own: every stretch between mints stays under an
+        # hour (scripts/test_release_ecs.py).
         timeout-minutes: 2
-        if: ${{ inputs.image == 'backend' || (!inputs.dry-run && contains(inputs.extra-images, 'sandbox')) }}
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
@@ -1235,7 +1235,7 @@ jobs:
           done
       - name: Verify, render, check the launch settings, register ops and record its revision (6b; nothing is run)
         if: ${{ inputs.image == 'backend' }}
-        timeout-minutes: 10
+        timeout-minutes: 5
         env:
           SIGNING_KEY: ${{ inputs.signing-key }}
           VERSION: "" # the version tag is added only on promotion to prod (playbook §5.2)
@@ -1317,6 +1317,182 @@ jobs:
           arn=$(aws ecs register-task-definition --cli-input-json file://ops.json --query taskDefinition.taskDefinitionArn --output text)
           aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/backend/one_off/ops" --type String --overwrite --value "${arn}" >/dev/null
           echo "Registered ${arn##*/} (not run)."
+      # --- The rollout is stable. Is the release healthy? Any failure from here on fails the job, and put-back restores
+      # every service on another machine. ---
+      - name: Baseline readiness through the edge (backend /api/status, web /sign-in)
+        id: ready
+        if: ${{ !inputs.dry-run }}
+        timeout-minutes: 4   # curl gives up after about 130 s
+        env:
+          DOMAIN: ${{ inputs.domain }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          if [ "${IMAGE}" = "backend" ]; then path="/api/status"; else path="/sign-in"; fi
+          curl --fail --silent --show-error --max-time 10 --retry 6 --retry-delay 10 --retry-all-errors "https://${DOMAIN}${path}" >/dev/null
+      - name: Every service's task definition carries this release's image digest (describe-services; no ecs:ListTasks)
+        if: ${{ !inputs.dry-run }}
+        timeout-minutes: 3
+        env:
+          DIGEST: ${{ needs.prepare.outputs.digest || needs.build.outputs.digest }}
+          SERVICES: ${{ steps.index.outputs.services }}
+        run: |
+          for svc in $(echo "${SERVICES}" | python3 -c "import json,sys;print(' '.join(json.load(sys.stdin)))"); do
+            td=$(aws ecs describe-services --cluster "${NAME}" --services "${svc}" --query 'services[0].taskDefinition' --output text)
+            # The container this release filled (the only one, or a daemon's sidecar) runs this digest.
+            images=$(aws ecs describe-task-definition --task-definition "${td}" --query 'taskDefinition.containerDefinitions[].image' --output json)
+            if ! IMAGES="${images}" python3 -c "import json,os,sys;sys.exit(0 if any(i.endswith('@' + os.environ['DIGEST']) for i in json.loads(os.environ['IMAGES'])) else 1)"; then
+              echo "::error::${svc} runs ${images}, not digest ${DIGEST}."; exit 1
+            fi
+          done
+      - name: The repo's own smoke checks against the domain, in addition (UC-DEL-001 row 7; @smoke journeys)
+        if: ${{ !inputs.dry-run }}
+        timeout-minutes: 10
+        env:
+          SCRIPT: ${{ inputs.smoke-script }}
+          DOMAIN: ${{ inputs.domain }}
+        run: |
+          case "${SCRIPT}" in
+            ""|/*|*..*) echo "::error::smoke-script must be a path inside the repository, got '${SCRIPT}'."; exit 1 ;;
+          esac
+          if [ ! -f "${SCRIPT}" ]; then
+            echo "::warning::${SCRIPT} is not in this repository: only the baseline readiness and digest checks ran."
+            echo "Warning: no ${SCRIPT} in the repository; only the baseline readiness and digest checks ran." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Without the deploy role's credentials or the means to request them again: black-box probes only.
+          env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+            -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN bash "${SCRIPT}"
+      - name: One event reaches every listening module (the backend's delivery probe, infra aws-stack §12.7; T230)
+        id: probe
+        if: ${{ !inputs.dry-run && inputs.event-probe && inputs.image == 'backend' }}
+        timeout-minutes: 8   # the probe's own wait 120 s, about 4 min to place, pull and boot, and the polls
+        env:
+          WAIT: "120"
+        run: |
+          set -o pipefail
+          # The worker service's live revision, never the family's newest (an infra apply can register a newer skeleton
+          # revision; after a put-back the newest is code that is not live). This role runs the worker family only for
+          # this (oidc-roles §7) and has no ecs:StopTask: the probe ends itself after WAIT seconds.
+          td=$(aws ecs describe-services --cluster "${NAME}" --services worker --query "services[?status=='ACTIVE'].taskDefinition | [0]" --output text)
+          case "${td}" in
+            *":task-definition/${NAME}-worker:"*) ;;
+            *) echo "::error::no live worker service revision to run the probe with (${td})."; exit 1 ;;
+          esac
+          if ! launch=$(aws s3 cp "s3://${NAME}-deploy/run/worker.json" - 2>/dev/null); then
+            echo "::error::s3://${NAME}-deploy/run/worker.json is missing: turn event_probe_enabled on in infra first, or drop the event-probe input."; exit 1
+          fi
+          cps=$(printf '%s' "${launch}" | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)["capacityProviderStrategy"]))')
+          task=$(aws ecs run-task --cluster "${NAME}" --task-definition "${td}" --count 1 --capacity-provider-strategy "${cps}" \
+            --started-by "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-probe" \
+            --overrides "{\"containerOverrides\":[{\"name\":\"worker\",\"command\":[\"event-probe\",\"--wait\",\"${WAIT}\"]}]}" \
+            --query 'tasks[0].taskArn' --output text)
+          if [ -z "${task}" ] || [ "${task}" = "None" ]; then echo "::error::run-task started no probe task."; exit 1; fi
+          echo "probe task ${task} (${td})"
+          aws ecs wait tasks-stopped --cluster "${NAME}" --tasks "${task}"
+          code=$(aws ecs describe-tasks --cluster "${NAME}" --tasks "${task}" --query "tasks[0].containers[?name=='worker'].exitCode | [0]" --output text)
+          case "${code}" in
+            0) echo "Delivery probe: every listening module answered." >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo "::error::delivery probe: some listening module did not answer (the task's log in /onepeek/${ENVIRONMENT}/... names it)."; exit 1 ;;
+            2) echo "::error::delivery probe: the probe was not sent (the task's log says why)."; exit 1 ;;
+            *) echo "::error::delivery probe: the task stopped with exit code ${code}."; exit 1 ;;
+          esac
+      - name: No deploy alarm of the rolled services fires after stable (ECS baked each one during its rollout)
+        id: watch
+        if: ${{ !inputs.dry-run }}
+        timeout-minutes: 8   # F658: two worst polls (190 s each, see poll()) and 100 s to spare
+        env:
+          SERVICES: ${{ steps.index.outputs.services }}
+          # F630: adaptive retries, 6 attempts per call (the CLI's default is 3), so an API throttle in one poll does not
+          # fail the watch and roll back a healthy release; still bounded by the step limit.
+          AWS_RETRY_MODE: adaptive
+          AWS_MAX_ATTEMPTS: "6"
+        run: |
+          set -o pipefail   # the runner's `bash -e {0}` has none (RV-107 B1)
+          # poll() is a pipeline (aws | tr | sed): without pipefail a failed describe-alarms would read as "no alarm".
+          # aws-stack §10.4: each service has exactly two deploy alarms, onepeek-<env>-deploy-<service>-errors and
+          # -latency; this release watches only those of the services it rolled (by exact name: a prefix for `api` would
+          # also match `api-critical`), so a web release never fails on an api alarm. They may be switched off
+          # (deploy_alarms_enabled, off until launch); then the watch cannot catch anything, which the run says out loud.
+          # REL-FAST (founder 2026-11-18): no fixed bake here. Each service rolls back on these alarms itself (ECS deployment
+          # alarms with rollback, aws-stack §10.4): the rollout's wait ends only at rolloutState COMPLETED, after ECS's own
+          # bake, and fails on an ECS rollback, so put-back puts every service back. This one check after the smoke checks
+          # covers the minutes since that bake ended.
+          mapfile -t names < <(printf '%s' "${SERVICES:-[]}" | NAME="${NAME}" python3 -c '
+          import json, os, re, sys
+          for s in json.load(sys.stdin):
+              if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", s):
+                  sys.exit(f"bad service name {s!r}")
+              for kind in ("errors", "latency"):
+                  print(os.environ["NAME"] + "-deploy-" + s + "-" + kind)
+          ')
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "::error::The rollout reported no services, so there is nothing to watch."
+            exit 1
+          fi
+          # F658: each attempt is bounded (connect 5 s, read 10 s; the CLI's default is 60 s each), so a poll of 6 attempts
+          # with adaptive backoff (at most 20 s each) ends within 190 s, and the last poll of the window ends inside the step.
+          poll() {  # $@: extra describe-alarms options; prints the matching alarm names on one line
+            aws cloudwatch describe-alarms --cli-connect-timeout 5 --cli-read-timeout 10 --alarm-names "${names[@]}" "$@" --query 'MetricAlarms[].AlarmName' --output text \
+              | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+          }
+          known=$(poll)   # an unreadable alarm list fails the step (and so rolls back); only a readable empty one skips
+          if [ -z "${known}" ]; then
+            # C11: with no alarm to poll, the check cannot catch anything, so it is skipped, out loud.
+            echo "::warning::None of the deploy alarms ${names[*]} exists: the alarm check is skipped, as it could not detect a regression."
+            echo "Warning: none of the deploy alarms (${names[*]}) exists, so the watch was skipped: it could not detect a regression." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "Checking: ${known}"
+          alarms=$(poll --state-value ALARM)
+          if [ -n "${alarms}" ]; then echo "::error::Deploy alarms firing: ${alarms}"; exit 1; fi
+          echo "No deploy alarm firing."
+      - name: Record the end in the release lock (done, the release is healthy; from here on nothing is rolled back)
+        if: ${{ !inputs.dry-run }}
+        timeout-minutes: 2
+        uses: ./_gh/actions/release-lock
+        with:
+          mode: phase
+          scope: ${{ inputs.image }}
+          environment: ${{ inputs.environment }}
+          token: ${{ needs.prepare.outputs.token }}
+          phase: done
+      - name: Release the release lock
+        # Mode release never waits: it frees a record in phase done (a dry run: locked) and refuses any other. When it
+        # fails, or this machine is lost before it, put-back frees the record and changes no service.
+        timeout-minutes: 3
+        uses: ./_gh/actions/release-lock
+        with:
+          mode: release
+          scope: ${{ inputs.image }}
+          environment: ${{ inputs.environment }}
+          token: ${{ needs.prepare.outputs.token }}
+      - name: Growth guard. Stages over their time budget (a warning, never a failure)
+        # This job still runs, so its own total is not checked, only its finished steps and the jobs before it.
+        id: budget
+        if: ${{ !inputs.dry-run }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          BUDGETS: .github/stage-budgets.yaml
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I _gh/scripts/stage_budget.py
+      - name: One release notice to Slack #deploys (never fails the release)
+        if: ${{ !inputs.dry-run }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_DEPLOYS_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RESULTS: '["success"]'
+          WATCH: ${{ steps.watch.outcome }}
+          STATUS: ${{ steps.ready.outcome }}
+          STATUS_PATH: ${{ inputs.image == 'backend' && '/api/status' || '/sign-in' }}
+          ALERTS_CHANNEL: ${{ inputs.alerts-channel }}
+          BUDGET_LINE: ${{ steps.budget.outputs.line }}
+          STARTED: ${{ needs.prepare.outputs.started }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: python3 -I _gh/scripts/notify_release.py
 
   finish:
     # Rows 7 to 11 and the unlock in one job (REL-FAST-2: verify and finish were two jobs on the same runner class and
