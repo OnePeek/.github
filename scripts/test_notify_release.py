@@ -21,15 +21,18 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 HOOK = "https://hooks.slack.example/services/T000/B000/s3cr3tW3bh00k"
 # The fail-open policy: the only jobs of the release workflows that may carry continue-on-error (job or step) or swallow
 # an error. Everything else in a release fails closed.
-FAIL_OPEN = {("release-ecs.yml", "finish"), ("release-notify.yml", "notify")}
-# T356 S7: release-ecs.yml's notice is three steps at the end of its finish job (one job hop saved), so there only those
+FAIL_OPEN = {("release-ecs.yml", "finish"), ("release-ecs.yml", "build-extra"), ("release-notify.yml", "notify")}
+# T356 S7: release-ecs.yml's notice is five steps at the end of its finish job (one job hop saved), so there only those
 # steps, and the results step that feeds them, may carry continue-on-error; the job itself fails closed.
-FAIL_OPEN_STEPS = {("release-ecs.yml", "finish"): {"results", "notify-sha", "notify-shared", None}}  # None: the post step
+# T411: build-extra's lookup of a finished sandbox image (and the code it needs) falls back to the build, and its late
+# tag tree-<key> only helps the next release; its scan, signature, promote and record steps fail closed.
+FAIL_OPEN_STEPS = {("release-ecs.yml", "finish"): {"results", "notify-sha", "notify-shared", "budget-file", "budget", None},  # None: the post step
+                   ("release-ecs.yml", "build-extra"): {"gh-code", "lookup", "tree-tag"}}
 
 
 def ecs_notify_steps() -> list:
-    """release-ecs.yml's notice: the last three steps of its finish job."""
-    return load("release-ecs.yml")["jobs"]["finish"]["steps"][-3:]
+    """release-ecs.yml's notice: the last five steps of its finish job (the growth guard's two before the post, T411)."""
+    return load("release-ecs.yml")["jobs"]["finish"]["steps"][-5:]
 RELEASE_WORKFLOWS = ("release-ecs.yml", "release-notify.yml", "release-lock.yml", "operate.yml")
 NOW = 1_800_000_000
 
@@ -370,24 +373,17 @@ class Workflows(unittest.TestCase):
     def test_both_notices_run_the_same_steps_but_their_env_ids_and_ifs(self):
         own = load("release-notify.yml")["jobs"]["notify"]["steps"]
         ecs = ecs_notify_steps()
-        # T411: release-notify.yml also reads the growth guard at the same commit and runs it before the notice.
-        guard = [st for st in own if str(st.get("id", "")).startswith("budget")]
-        self.assertEqual([st["id"] for st in guard], ["budget-file", "budget"])
-        self.assertEqual(own[2:4], guard)
-        own = [st for st in own if st not in guard]
-        self.assertEqual(own[1]["with"]["sparse-checkout"].split(), ["scripts/notify_release.py", "scripts/stage_budget.py"])
-        self.assertEqual((ecs[1]["name"], own[1]["name"]), ("OnePeek/.github at that commit (scripts/notify_release.py only)",
-                                                            "OnePeek/.github at that commit (the notifier and the growth guard only)"))
-        own[1] = {**own[1], "name": ecs[1]["name"], "with": {**own[1]["with"], "sparse-checkout": ecs[1]["with"]["sparse-checkout"]}}
         strip = lambda steps: [{k: v for k, v in st.items() if k not in ("env", "id", "if") or (k == "env" and i < len(steps) - 1)}
                                for i, st in enumerate(steps)]
         self.assertEqual(strip(ecs), strip(own))
-        self.assertEqual([st.get("id") for st in ecs], ["notify-sha", "notify-shared", None])
+        self.assertEqual([st.get("id") for st in ecs], ["notify-sha", "notify-shared", "budget-file", "budget", None])
         for steps in (ecs, own):
+            self.assertEqual(steps[3]["env"], {"BUDGETS": "_caller/.github/stage-budgets.yaml", "GH_TOKEN": "${{ github.token }}"})
+            self.assertEqual(steps[-1]["env"]["BUDGET_LINE"], "${{ steps.budget.outputs.line }}")
             self.assertEqual(steps[-1]["run"], "python3 -I _gh/scripts/notify_release.py")
             self.assertEqual(steps[-1]["env"]["SLACK_WEBHOOK"], "${{ secrets.SLACK_DEPLOYS_WEBHOOK }}")
             self.assertEqual(steps[1]["with"]["ref"], "${{ job.workflow_sha }}")
-            self.assertEqual(steps[1]["with"]["sparse-checkout"], "scripts/notify_release.py")
+            self.assertEqual(steps[1]["with"]["sparse-checkout"].split(), ["scripts/notify_release.py", "scripts/stage_budget.py"])
 
     def test_the_notices_are_fail_open_short_and_on_our_runners(self):
         # F680: on both releases of 2026-11-15 the notify job, pinned to ubuntu-latest, was never started ("recent account
@@ -419,9 +415,12 @@ class Workflows(unittest.TestCase):
         finish = doc["jobs"]["finish"]
         self.assertEqual(set(finish["needs"]), set(doc["jobs"]) - {"finish"})   # finish is the last job
         self.assertIn("inputs.environment != 'prod'", finish["if"])
-        first, shared, post = ecs_notify_steps()
+        first, shared, budget_file, budget, post = ecs_notify_steps()
         self.assertEqual(first["if"], "${{ always() && !inputs.dry-run && needs.prepare.outputs.skip != 'true' }}")
         self.assertEqual(shared["if"], "${{ always() && steps.notify-sha.outputs.ok == 'true' }}")
+        # T411: the notice waits for the guard but never on its result, and the release result is taken before both.
+        self.assertEqual(budget_file["if"], "${{ always() && steps.notify-shared.outcome == 'success' }}")
+        self.assertEqual(budget["if"], "${{ always() && steps.budget-file.outcome == 'success' }}")
         self.assertEqual(post["if"], "${{ always() && steps.notify-shared.outcome == 'success' }}")
         env = post["env"]
         # RESULTS: the needed jobs' results plus this job's status before the tag step (the tag never decides it).

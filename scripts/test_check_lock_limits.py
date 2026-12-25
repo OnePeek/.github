@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 import check_lock_limits as c
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
@@ -35,12 +37,26 @@ class Limits(unittest.TestCase):
 
     def test_the_other_steps_limits_are_read_from_the_workflow(self):
         # finish: the verify steps (68, the delivery probe's 8 included, T230), its deployment record (10), its unlock step (40),
-        # the API client, tag and notice steps (15, T356 S7) and 11 untimed fit in 145; a longer
+        # the API client, tag and notice steps (15, T356 S7), the lock's code (3) and the growth guard (2, T411) and 12 untimed fit in 150; a longer
         # deployment record does not.
         record = "        timeout-minutes: 10\n        env:\n          GH_TOKEN: ${{ github.token }}\n          COMMIT: ${{ needs.prepare.outputs.commit }}\n"
         problems = self.check(("release-ecs.yml", record, record.replace("timeout-minutes: 10", "timeout-minutes: 25")))
-        self.assertTrue(any("release-ecs.yml job finish: timeout-minutes 145 is below its wait cap and its other steps' limits, 159 in all" in p
+        self.assertTrue(any("release-ecs.yml job finish: timeout-minutes 150 is below its wait cap and its other steps' limits, 164 in all" in p
                             for p in problems), problems)
+
+    def test_every_mode_of_the_lock_action_but_phase_waits(self):
+        use = lambda **with_: {"uses": "./_gh/actions/release-lock", "with": with_}
+        for mode in ("take", "release", "put-back", "${{ inputs.mode }}", None):
+            self.assertTrue(c.waits(use(mode=mode)), mode)
+        self.assertFalse(c.waits(use(mode="phase")))
+        self.assertTrue(c.waits({"run": ". _gh/actions/release-lock/lock.sh\nlock_take"}))
+        self.assertFalse(c.waits({"run": ". _gh/actions/release-lock/lock.sh\nlock_write_phase rolling"}))
+
+    def test_every_step_that_fetches_the_locks_code_before_an_unlock_has_a_limit(self):
+        for name, job in (("release-ecs.yml", "finish"), ("operate.yml", "unlock")):
+            steps = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"][job]["steps"]
+            fetch = [s for s in steps if "actions/release-lock" in str(s.get("with", {}).get("sparse-checkout", "")) or "LOCK_CODE" in s.get("env", {})]
+            self.assertEqual([s.get("timeout-minutes") for s in fetch], [1, 1, 1], name)
 
     def test_the_unlock_step_has_its_own_limit_holding_the_migrate_wait_and_the_put_back(self):
         for name in ("release-ecs.yml", "operate.yml"):
