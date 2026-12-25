@@ -14,7 +14,8 @@ Fails when, for any waiting job of the shared workflows:
     mapping, as the lint reads it);
   - the wait cap the workflow sets is not the one in the table, or its re-mint interval is not below the shortest
     credential lifetime it holds (1 hour: the OIDC role session and the App installation token);
-  - a job that waits (runs lock_take, lock_finish or lock_freeze) is missing from the table below, which this test holds as data.
+  - a job that waits (uses actions/release-lock in mode take, release or put-back, or runs lock_take, lock_finish or
+    lock_freeze from its lock.sh) is missing from the table below, which this test holds as data.
 Run by this repo's pull requests (workflow-lint service-list, with onepeek-infra at dev as _infra) and by
 ship_change_set.py before it merges a pin move of these workflows.
 """
@@ -52,12 +53,15 @@ def lifetimes(infra_config: Path) -> dict[str, int]:
     return {"spot": int(life["spot"]), "on-demand": int(life["on-demand"])}
 
 
-BLOCK = re.compile(r"# --- release-lock begin.*?# --- release-lock end ---", re.S)
+LOCK_ACTION = "actions/release-lock"
+NO_WAIT_MODES = {"phase"}  # the action's one mode that never waits; a mode this test cannot read counts as waiting
 
 
 def waits(step: dict) -> bool:
-    """A step that calls a waiting lock function (outside the shared block, which only defines them)."""
-    code = BLOCK.sub("", str(step.get("run", "")))
+    """A step that uses the lock action in a waiting mode (take, release, put-back), or calls a waiting lock function."""
+    if str(step.get("uses", "")).split("@")[0].endswith(LOCK_ACTION):
+        return (step.get("with") or {}).get("mode") not in NO_WAIT_MODES
+    code = str(step.get("run", ""))
     return any(re.search(r"(^|[\s;|&(])" + w + r"\b", code) for w in WAITING)
 
 

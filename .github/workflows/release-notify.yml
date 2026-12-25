@@ -5,6 +5,10 @@
 # never failing or slowing the release (on the caller's runner, small class, seconds long, continue-on-error on the job
 # and every step; an unset secret and a Slack error are warnings; the webhook URL is never printed). Never for prod.
 #
+# Growth guard (T411): when the caller has `.github/stage-budgets.yaml` (scripts/stage_budget.py: one line
+# `<job or step>: <n>m`), a stage of this run over its budget gives a ::warning::, a row in the run summary and one line
+# in the message. No file: nothing is checked and the message is as before.
+#
 # A caller adds, as its last job (needs: every other job; `if: always()`, and not when the run skipped itself):
 #   notify:
 #     needs: [<every other job>]
@@ -83,7 +87,7 @@ jobs:
           else
             echo "::warning::job.workflow_sha is '${WORKFLOW_SHA}', not a commit SHA: no release notice is posted; the release is not affected."
           fi
-      - name: OnePeek/.github at that commit (scripts/notify_release.py only)
+      - name: OnePeek/.github at that commit (the notifier and the growth guard only)
         id: shared
         if: ${{ steps.sha.outputs.ok == 'true' }}
         continue-on-error: true
@@ -93,9 +97,31 @@ jobs:
           repository: OnePeek/.github
           ref: ${{ job.workflow_sha }}
           path: _gh
-          sparse-checkout: scripts/notify_release.py
+          sparse-checkout: |
+            scripts/notify_release.py
+            scripts/stage_budget.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: The caller's stage budgets (.github/stage-budgets.yaml only)
+        id: budget-file
+        if: ${{ steps.shared.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: _caller
+          sparse-checkout: .github/stage-budgets.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Growth guard. Stages over their time budget (a warning, never a failure)
+        id: budget
+        if: ${{ steps.budget-file.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          BUDGETS: _caller/.github/stage-budgets.yaml
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I _gh/scripts/stage_budget.py
       - name: One release notice to Slack #deploys (never fails the release)
         if: ${{ steps.shared.outcome == 'success' }}
         continue-on-error: true
@@ -110,4 +136,5 @@ jobs:
           STATUS_PATH: ${{ inputs.status-path }}
           STARTED: ${{ inputs.started }}
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          BUDGET_LINE: ${{ steps.budget.outputs.line }}
         run: python3 -I _gh/scripts/notify_release.py

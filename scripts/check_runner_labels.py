@@ -89,7 +89,7 @@ TIMEOUT_EXCEPTIONS = {
     # stateful, each under the on-demand lifetime of 180 less 20. Listed even where the class cap allows more, so the
     # limits test (scripts/check_lock_limits.py) reads the same entries.
     ("OnePeek/.github", "release-ecs.yml", "prepare"): 142,  # +7 for the image lookup (T356 S7)
-    ("OnePeek/.github", "release-ecs.yml", "finish"): 145,  # verify and finish in one job since REL-FAST-2; +10 for the delivery probe (T230); +15 for the API client, tag and notice steps (T356 S7)
+    ("OnePeek/.github", "release-ecs.yml", "finish"): 150,  # verify and finish in one job since REL-FAST-2; +10 for the delivery probe (T230); +15 for the API client, tag and notice steps (T356 S7); +3 for the lock code and +2 for the growth guard (T411)
     ("OnePeek/.github", "operate.yml", "lock"): 135,
     ("OnePeek/.github", "operate.yml", "unlock"): 60,
     ("OnePeek/.github", "release-lock.yml", "lock"): 135,

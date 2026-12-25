@@ -5,13 +5,18 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lock_action_steps import ACTION, ACTION_DIR, LOCK_SH, USES, fetches_code, link_gh, script_of  # noqa: E402
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 RELEASE = yaml.safe_load((WORKFLOWS / "release-ecs.yml").read_text(encoding="utf-8"))
@@ -25,7 +30,7 @@ ENV = {"NAME": "onepeek-preprod", "ENVIRONMENT": "preprod", "IMAGE": "backend", 
 
 
 def step(job: str, name: str) -> str:
-    return next(s["run"] for s in RELEASE["jobs"][job]["steps"] if s.get("name", "").startswith(name))
+    return script_of(step_of(job, name))
 
 
 def step_of(job: str, name: str) -> dict:
@@ -33,7 +38,11 @@ def step_of(job: str, name: str) -> dict:
 
 
 def step_condition(expr: str, ok: bool, inputs: dict, outcomes: dict, outputs: dict | None = None) -> bool:
-    """A step's `if` evaluated the way Actions does: ok is the job's status so far, outcomes the earlier steps'."""
+    return bool(step_value(expr, ok, inputs, outcomes, outputs))
+
+
+def step_value(expr: str, ok: bool, inputs: dict, outcomes: dict, outputs: dict | None = None):
+    """An expression of a step evaluated the way Actions does: ok is the job's status so far, outcomes the earlier steps'."""
     e = expr.strip()
     e = e[3:-2] if e.startswith("${{") else e
     e = re.sub(r"steps\.([\w-]+)\.outcome", lambda m: repr(outcomes.get(m.group(1), "skipped")), e)
@@ -42,7 +51,7 @@ def step_condition(expr: str, ok: bool, inputs: dict, outcomes: dict, outputs: d
     e = e.replace("success()", repr(ok)).replace("always()", "True").replace("!cancelled()", "True")
     e = e.replace("&&", " and ").replace("||", " or ")
     e = re.sub(r"!(?!=)", " not ", e)
-    return bool(eval(e, {"__builtins__": {}}))  # noqa: S307  (the workflow's own expressions, in a test)
+    return eval(e, {"__builtins__": {}})  # noqa: S307  (the workflow's own expressions, in a test)
 
 
 def needs_of(job: str) -> list[str]:
@@ -55,6 +64,7 @@ def run_step(script: str, aws: str, extra_env: dict[str, str] | None = None, fil
     """Returns the result, every stub call, and what the step wrote to GITHUB_OUTPUT (and GITHUB_STEP_SUMMARY)."""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
+        link_gh(root)
         stubs = {"aws": aws, "docker": "", "cosign": "", "curl": "", "sha256sum": "", "tar": "", **(extra_stubs or {})}
         for tool, body in stubs.items():
             f = root / tool
@@ -116,17 +126,19 @@ events = [{"createdAt": "2026-11-14T22:%02d:00Z" % i, "message": "(service %s) e
 print(json.dumps({"services": [{"serviceName": svc, "deployments": deployments, "events": events}], "failures": []}))
 """
 DESCRIBE = """*"describe-services"*"--output json"*) python3 ds.py "$@";;"""
-STABLE_FN = re.search(r"# --- stable-wait begin[^\n]*\n.*?# --- stable-wait end ---\n", step("deploy", "Verify, render, register and update each order"), re.S).group(0)
+STABLE_FN = re.search(r"# --- stable-wait begin[^\n]*\n.*?# --- stable-wait end ---\n", LOCK_SH, re.S).group(0)
 
 
 IN_ECR = f"echo {DIGEST}"
 NOT_IN_ECR = 'echo "An error occurred (ImageNotFoundException)" >&2; exit 254'
+SANDBOX_KEY = "5" * 40
+DEV_COMMIT = "sha-" + "1" * 12
 BUILT = '{"containerimage.digest": "sha256:' + "b" * 64 + '"}'
 
 
 class BuildExtra(unittest.TestCase):
     """T91 and T382 (decision 1547): the extra image `sandbox` is built, scanned, signed and recorded by the release
-    itself, beside the main image (found or built), because no dev build makes a tree-<tree> sandbox image."""
+    itself, beside the main image (found or built), unless an earlier release did so for the same content (FoundExtra)."""
     job = RELEASE["jobs"]["build-extra"]
     known = step("build-extra", "Only known extra images")
     push = step("build-extra", "Build the sandbox image")
@@ -135,7 +147,8 @@ class BuildExtra(unittest.TestCase):
 
     def build(self, ecr: str):
         # The metadata file sits in RUNNER_TEMP; the docker stand-in writes it, as buildx does.
-        return run_step(self.push.replace("${RUNNER_TEMP}", "."), aws_stub(ecr), {"IMAGE": "sandbox"}, files={"meta.json": BUILT})
+        return run_step(self.push.replace("${RUNNER_TEMP}", "."), aws_stub(ecr),
+                        {"IMAGE": "sandbox", "KEY": SANDBOX_KEY, "SANDBOX_BUILD": self.job["env"]["SANDBOX_BUILD"]}, files={"meta.json": BUILT})
 
     def sign(self, recorded: str = "none", cosign: str = ""):
         aws = f"""case "$*" in
@@ -167,13 +180,17 @@ esac"""
         self.assertTrue(builds[0].endswith(" --target lambda sandbox/parse"), builds[0])
         self.assertEqual(re.findall(r"--tag (\S+)", builds[0]), [f"111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/sandbox:{COMMIT}"])
         self.assertIn(f"org.opencontainers.image.version=1.2.3+{COMMIT}", builds[0])
+        self.assertIn(f"--label info.onepeek.tree={SANDBOX_KEY} ", builds[0])
+        self.assertIn(" --platform linux/arm64 --provenance=false ", builds[0])
         self.assertIn("digest=sha256:" + "b" * 64, output)
+        self.assertIn("built=true", output)
 
     def test_this_commits_image_is_reused_without_a_build(self):
         out, calls, output = self.build(IN_ECR)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertNotIn("docker buildx", calls)
         self.assertIn(f"digest={DIGEST}", output)
+        self.assertNotIn("built=", output)   # so it is not tagged tree-<key>: this run did not label it
 
     def test_any_other_ecr_answer_stops(self):
         out, calls, output = self.build('echo "AccessDeniedException" >&2; exit 254')
@@ -208,10 +225,10 @@ esac"""
         self.assertLess(at("Build the sandbox image"), at("Trivy"))
         self.assertLess(at("Trivy"), at("Syft SPDX SBOM"))
         trivy = self.job["steps"][at("Trivy")]
-        self.assertEqual((trivy["with"]["severity"], trivy["with"]["exit-code"], trivy["with"]["image-ref"]), ("CRITICAL", "1", "${{ steps.push.outputs.ref }}"))
+        self.assertEqual((trivy["with"]["severity"], trivy["with"]["exit-code"], trivy["with"]["image-ref"]), ("CRITICAL", "1", "${{ steps.lookup.outputs.image-ref || steps.push.outputs.ref }}"))
 
     def test_its_digest_reaches_deploy_and_the_deployment_record(self):
-        self.assertEqual(self.job["outputs"], {"sandbox": "${{ steps.record.outputs.sandbox }}"})
+        self.assertEqual(self.job["outputs"], {"sandbox": "${{ steps.promote.outputs.digest || steps.record.outputs.sandbox }}"})
         record = step_of("finish", "Deployment record")["env"]["DIGESTS"]
         self.assertEqual(RELEASE["jobs"]["deploy"]["env"]["DIGESTS"], record)
         self.assertIn("sandbox@${{ fromJSON(env.DIGESTS).sandbox }}", step_of("deploy", "Lambda sandbox")["env"]["SANDBOX_REF"])
@@ -220,6 +237,126 @@ esac"""
         for sandbox in ("", DIGEST):
             got = json.loads(main.format("backend", "sha256:m", tail.format(sandbox) if sandbox else ""))
             self.assertEqual(got, {"backend": "sha256:m", **({"sandbox": sandbox} if sandbox else {})})
+
+
+class FoundExtra(unittest.TestCase):
+    """T411: the sandbox image is found by its content (tree-<key>) and only scanned and promoted; anything else builds it.
+    The steps run the real scripts/image_identity.py against a stand-in aws and cosign."""
+    job = RELEASE["jobs"]["build-extra"]
+    KEY_STEP, LOOKUP, PROMOTE, TAG = "The sandbox image's key", "The sandbox image of this content", "Promote the found image", "Tag the image this run built"
+    REF = f"111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/sandbox@{DIGEST}"
+    DENIED = 'echo "An error occurred (AccessDeniedException)" >&2; exit 254'
+
+    def identity(self, name: str, tree_tag: str = IN_ECR, release_tag: str = IN_ECR, label: str = SANDBOX_KEY, cosign: str = "", **env):
+        config = json.dumps({"config": {"Labels": {"info.onepeek.tree": label, "org.opencontainers.image.revision": "1" * 40}}})
+        media = "application/vnd.oci.image.manifest.v1+json"
+        manifest = json.dumps({"mediaType": media, "config": {"digest": "sha256:" + "c" * 64}})
+        with tempfile.TemporaryDirectory() as d:
+            for file, text in (("config", config), ("image", json.dumps({"images": [{"imageManifest": manifest, "imageManifestMediaType": media}]}))):
+                Path(d, file).write_text(text)
+            aws = f"""case "$*" in
+*sts*) echo 111111111111;;
+*"ecr get-login-password"*) echo pw;;
+*"ecr describe-images"*imageTag=tree-*) {tree_tag};;
+*"ecr describe-images"*imageTag=sha-*) {release_tag};;
+*"ecr batch-get-image"*) cat {d}/image;;
+*"ecr get-download-url-for-layer"*) echo file://{d}/config;;
+esac"""
+            env = {"IMAGE": "sandbox", "KEY": SANDBOX_KEY, "SIGNING_KEY": "awskms:///alias/k", "DIGEST": DIGEST, "RUNNER_TEMP": ".", **env}
+            return run_step(step("build-extra", name), aws, env, extra_stubs={"cosign": cosign}, with_summary=True)
+
+    def runs(self, found: bool, built: bool = True) -> list[str]:
+        """The names of the steps whose `if` holds, with the lookup's and the push's outputs as given."""
+        outputs = {"lookup.digest": DIGEST if found else "", "push.built": "true" if built and not found else ""}
+        names = []
+        for s in self.job["steps"]:
+            e = re.sub(r"steps\.([\w-]+)\.outputs\.([\w-]+)", lambda m: repr(outputs[f"{m[1]}.{m[2]}"]), str(s.get("if", "true"))[3:-2] if "if" in s else "True")
+            e = e.replace("contains(inputs.extra-images, 'sandbox')", "True").replace("&&", " and ")
+            if eval(e, {"__builtins__": {}}):  # noqa: S307  (the workflow's own expressions, in a test)
+                names.append(s.get("name") or s["uses"].split("@")[0])
+        return names
+
+    def test_the_key_follows_the_content_and_the_build_flags(self):
+        def key(tree: str = "a" * 40, build: str = self.job["env"]["SANDBOX_BUILD"], git: str = "") -> tuple[int, str]:
+            real = shutil.which("git")
+            stub = f'if [ "$1" = rev-parse ]; then {git or "echo " + tree}; else exec {real} "$@"; fi'
+            out, calls, output = run_step(step("build-extra", self.KEY_STEP), "", {"SANDBOX_BUILD": build}, extra_stubs={"git": stub})
+            self.assertIn("git rev-parse HEAD:sandbox", calls)
+            return out.returncode, output
+        code, first = key()
+        self.assertEqual(code, 0)
+        self.assertRegex(first, r"\Akey=[0-9a-f]{40}\n\Z")
+        self.assertEqual(key()[1], first)
+        self.assertNotEqual(key(tree="b" * 40)[1], first)
+        self.assertNotEqual(key(build="--platform linux/amd64 sandbox/parse")[1], first)
+        code, output = key(git="exit 128")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(output, "")
+
+    def test_the_build_flags_have_one_place(self):
+        self.assertEqual(self.job["env"], {"SANDBOX_BUILD": "--platform linux/arm64 --provenance=false --target lambda sandbox/parse"})
+        self.assertNotIn("--target", step("build-extra", "Build the sandbox image"))
+
+    def test_a_found_image_is_scanned_and_promoted_with_no_build(self):
+        out, _, output, summary, _ = self.identity(self.LOOKUP)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(sorted(output.split()), [f"digest={DIGEST}", f"image-ref={self.REF}"])
+        self.assertIn("no build", summary)
+        out, calls, output, _, _ = self.identity(self.PROMOTE)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"digest={DIGEST}\n", output)   # the job's output `sandbox`, a digest as on the built path
+        self.assertLess(calls.index("cosign verify"), calls.index("put-parameter"))
+        for what, value in (("digest", DIGEST), ("commit", DEV_COMMIT)):
+            self.assertIn(f"--name /onepeek/preprod/release/sandbox/{what} --type String --overwrite --value {value}", calls)
+        steps = self.runs(found=True)
+        at = lambda start: next(i for i, n in enumerate(steps) if n.startswith(start))  # noqa: E731
+        order = [at("sigstore/cosign-installer"), at("OnePeek/.github at"), at(self.KEY_STEP), at(self.LOOKUP), at("Trivy"), at(self.PROMOTE)]
+        self.assertEqual(order, sorted(order))
+        for gone in ("docker/setup-buildx", "Build the sandbox image", "Cache the verified syft", "Install syft", "Syft SPDX", "Tag the image", "actions/upload-artifact"):
+            self.assertFalse([n for n in steps if n.startswith(gone)], gone)
+
+    def test_not_found_builds_and_tags_last(self):
+        for case, text in (({"tree_tag": NOT_IN_ECR}, "no image tree-"), ({"label": "9" * 40}, "label is"), ({"cosign": "[ $1 != verify ]"}, "does not verify")):
+            out, _, output, summary, _ = self.identity(self.LOOKUP, **case)
+            self.assertEqual((out.returncode, output), (0, ""), (case, out.stderr))
+            self.assertIn(text, summary)
+        steps = self.runs(found=False)
+        self.assertNotIn(self.PROMOTE, " ".join(steps))
+        at = lambda start: next(i for i, n in enumerate(steps) if n.startswith(start))  # noqa: E731
+        order = [at("docker/setup-buildx"), at("Build the sandbox image"), at("Trivy"), at("Install syft"), at("Syft SPDX"), at("Tag the image")]
+        self.assertEqual(order, sorted(order))
+        self.assertFalse([n for n in self.runs(found=False, built=False) if n.startswith("Tag the image")])
+
+    def test_a_lookup_error_builds_and_never_fails_the_release(self):
+        for case in ({"tree_tag": self.DENIED}, {"cosign": "[ $1 != login ]"}):
+            out, _, output, summary, _ = self.identity(self.LOOKUP, **case)
+            self.assertEqual((out.returncode, output), (0, ""), (case, out.stderr))
+            self.assertIn("::warning::", out.stdout)
+            self.assertIn("the lookup failed", summary)
+        for name in (self.LOOKUP, "OnePeek/.github at this workflow's commit"):   # a hang, or no code to look up with
+            self.assertIs(step_of("build-extra", name)["continue-on-error"], True)
+
+    def test_a_promote_that_refuses_stops_the_release_with_nothing_recorded(self):
+        for case in ({"cosign": "[ $1 != verify ]"}, {"label": "9" * 40}, {"release_tag": "echo sha256:" + "d" * 64}, {"release_tag": self.DENIED}):
+            out, calls, output, _, _ = self.identity(self.PROMOTE, **case)
+            self.assertNotEqual(out.returncode, 0, case)
+            self.assertNotIn("put-parameter", calls)
+            self.assertNotIn("digest=", output)
+        self.assertNotIn("continue-on-error", step_of("build-extra", self.PROMOTE))   # so deploy does not start (JobGraph)
+
+    def test_the_late_tag_is_put_on_the_built_image_and_only_warns(self):
+        tag = lambda aws: run_step(step("build-extra", self.TAG), aws, {"IMAGE": "sandbox", "KEY": SANDBOX_KEY, "DIGEST": DIGEST})  # noqa: E731
+        read = 'case "$*" in *imageManifestMediaType*) echo media;; *batch-get-image*) echo "{ the manifest }";; *put-image*) %s;; esac'
+        out, calls, _ = tag(read % "true")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("::warning::", out.stdout)
+        self.assertIn(f"put-image --repository-name onepeek-preprod/sandbox --image-tag tree-{SANDBOX_KEY} --image-manifest {{ the manifest }} "
+                      f"--image-manifest-media-type media --image-digest {DIGEST}", calls)
+        for aws in (read % "exit 254", "exit 254"):
+            out, _, _ = tag(aws)
+            self.assertEqual(out.returncode, 0)
+            self.assertIn("::warning::", out.stdout)
+        self.assertIs(step_of("build-extra", self.TAG)["continue-on-error"], True)
 
 
 TAG_TEXT = (WORKFLOWS / "release-tag.yml").read_text(encoding="utf-8")
@@ -384,7 +521,7 @@ class ArchitectureAwareTools(unittest.TestCase):
     text = (WORKFLOWS / "release-ecs.yml").read_text(encoding="utf-8")
 
     def test_qemu_runs_only_off_arm64(self):
-        for name in ("release-ecs.yml", "deploy-ecs.yml"):
+        for name in ("release-ecs.yml",):
             doc = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
             found = 0
             for job in doc["jobs"].values():
@@ -547,9 +684,10 @@ class Rolling(unittest.TestCase):
 
     def test_verify_writes_done_after_a_clean_watch_and_locked_after_a_stable_rollback(self):
         end = step("finish", "Record the end in the release lock")
+        phase_of = step_of("finish", "Record the end in the release lock")["with"]["phase"]
         for watch, phase in (("success", "done"), ("failure", "locked")):
             held = L.mine("rolling", previous=L.PREV)
-            out = L.run(end, keys={L.BACKEND: held}, LOCK_TOKEN=L.TOKEN, WATCH=watch)
+            out = L.run(end, keys={L.BACKEND: held}, LOCK_TOKEN=L.TOKEN, PHASE=step_value(phase_of, True, {}, {"watch": watch}))
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             rec = json.loads(out.keys[L.BACKEND])
             self.assertEqual(rec["phase"], phase)
@@ -1196,7 +1334,12 @@ class StableWait(unittest.TestCase):
             steps = RELEASE["jobs"][job_id]["steps"]
             mints = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("aws-actions/configure-aws-credentials@")]
             self.assertTrue(mints, job_id)
-            for start, end in zip(mints, mints[1:] + [len(steps)]):
+            # finish's notice and growth guard (its last steps, from notify-sha on) call no AWS, so the last session need
+            # not cover their limits (T411).
+            last = next((i for i, s in enumerate(steps) if s.get("id") == "notify-sha"), len(steps))
+            for s in steps[last:]:
+                self.assertNotRegex(json.dumps(s), r"\baws\b|cosign|_gh/actions", s.get("name"))
+            for start, end in zip(mints, mints[1:] + [last]):
                 stretch = sum(s.get("timeout-minutes", 0) for s in steps[start + 1:end])
                 self.assertLessEqual(stretch, 55, (job_id, steps[start].get("name"), stretch))
 
@@ -1346,8 +1489,10 @@ esac"""
     def test_the_rollout_wait_ends_only_after_ecs_s_own_bake(self):
         # The bake moved into ECS: the rollout's wait must still require rolloutState COMPLETED and fail on an ECS rollback.
         roll = step("deploy", "Verify, render, register and update each order")
-        self.assertIn('state == "COMPLETED"', roll)
-        self.assertIn("was rolled back by ECS (circuit breaker/alarm)", roll)
+        # The step calls the one stability wait of the lock's file (T411), which StableWait runs for real.
+        self.assertLess(roll.index(". _gh/actions/release-lock/lock.sh"), roll.index("if ! rollout_wait "))
+        self.assertIn('state == "COMPLETED"', STABLE_FN)
+        self.assertIn("was rolled back by ECS (circuit breaker/alarm)", STABLE_FN)
 
     def test_an_unreadable_alarm_list_fails_the_watch_and_never_skips_it(self):
         script = step("finish", "No deploy alarm of the rolled services")
@@ -1702,7 +1847,6 @@ class CosignRegistryLogin(unittest.TestCase):
 
 
 TREE = "7" * 40
-DEV_COMMIT = "sha-" + "1" * 12
 GIT = f'echo {TREE}'
 
 
@@ -1988,6 +2132,8 @@ class JobGraph(unittest.TestCase):
                 # guard is its first step (always(): it also gates the record), so nothing runs before it either way
                 steps = steps[1:next(i for i, s in enumerate(steps) if s.get("id") == "rollback") - 1]
             for s in steps:
+                if name == "finish" and fetches_code(s):
+                    continue   # only fills _gh, for the unlock, which always runs (T411): it changes nothing, so it gates nothing
                 if s.get("name", "").startswith(RolloutPhases.NAME):
                     continue   # a read-only summary (RolloutPhases): it changes nothing, so it gates nothing
                 self.assertNotRegex(str(s.get("if", "")), r"always\(\)|cancelled\(\)", f"{name}: {s.get('name') or s.get('uses')}")
@@ -2076,7 +2222,9 @@ class VerifyRollsBack(unittest.TestCase):
         names = [s.get("id") or s.get("name", "") for s in steps]
         end = names.index(next(n for n in names if n.startswith("Record the end in the release lock")))
         for s in steps[1:end + 1]:
-            if s.get("name", "") != "Open an issue naming the failure":   # runs only after the rollback, itself gated
+            if fetches_code(s):   # the lock's code, for the unlock too, so whatever happened (T411)
+                self.assertIn("always()", s["if"], s["name"])
+            elif s.get("name", "") != "Open an issue naming the failure":   # runs only after the rollback, itself gated
                 self.assertIn("env.VERIFY_RUNS == 'true'", s["if"], s.get("name") or s.get("id"))
         unlock = next(i for i, s in enumerate(steps) if s.get("name", "").startswith("Release the release lock"))
         after = [s.get("name") or s.get("uses") for s in steps[end + 1:unlock + 1]]
@@ -2091,6 +2239,86 @@ class VerifyRollsBack(unittest.TestCase):
             gate = "success()" if ("clients/typescript" in str(s) or s.get("id") == "tag") else "always()"
             self.assertIn(gate, s["if"], label)
         self.assertEqual(steps[-1]["name"], "One release notice to Slack")
+
+
+class LockCodeReachesTheLastJob(unittest.TestCase):
+    """T411: the job that ends the lock (finish, unlock) gets the lock's code from the take's own job output, so no fetch
+    can fail between a rollout and its unlock. Only with no such copy is it checked out, twice at most."""
+
+    JOBS = (("release-ecs.yml", "finish", "prepare"), ("operate.yml", "unlock", "lock"))
+
+    def steps(self, name: str, job: str) -> list[dict]:
+        return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"][job]["steps"]
+
+    def walk(self, steps: list[dict], copied: bool, *checkouts: str) -> tuple[int, bool]:
+        """How many checkouts run with these results, and whether the job is still green (no step may hide a failure)."""
+        copy, *fetches = [s for s in steps if fetches_code(s)]
+        self.assertEqual((copy["id"], copy["if"], len(fetches)), ("lock-copy", "${{ always() }}", 2))
+        ok, outcomes, ran = True, {}, 0
+        for step in fetches:
+            self.assertNotIn("continue-on-error", step)
+            expr = step["if"].replace("steps.lock-copy.outputs.ok", repr("true" if copied else ""))
+            if step_condition(expr, ok, {}, outcomes):
+                outcomes[step.get("id", "again")] = checkouts[ran]
+                ok = ok and checkouts[ran] == "success"
+                ran += 1
+        return ran, ok
+
+    def test_no_checkout_runs_with_a_copy_and_a_failed_first_checkout_is_retried_without_one(self):
+        for name, job, _ in self.JOBS:
+            steps = self.steps(name, job)
+            self.assertEqual(self.walk(steps, True), (0, True), name)
+            self.assertEqual(self.walk(steps, False, "success"), (1, True), name)
+            for bad in ("failure", "cancelled"):
+                self.assertEqual(self.walk(steps, False, bad, "success"), (2, False), name)
+            # The job is red after a failed checkout, so the unlock and what it needs run whatever happened before.
+            unlock = next(i for i, s in enumerate(steps) if s.get("name") == "Release the release lock")
+            needed = [steps[unlock], steps[unlock - 1]] + [s for s in steps if s.get("id") == "role"]
+            self.assertEqual({s["if"] for s in needed}, {"${{ always() }}"}, name)
+
+    def test_the_code_is_fetched_before_any_step_that_needs_it_and_the_same_way_twice(self):
+        for name, job, _ in self.JOBS:
+            steps = self.steps(name, job)
+            last = max(i for i, s in enumerate(steps) if fetches_code(s))
+            first = min(i for i, s in enumerate(steps) if s.get("uses") == USES or "_gh/actions/release-lock/lock.sh" in str(s.get("run", "")) and not fetches_code(s))
+            self.assertLess(last, first, name)
+            _copy, one, two = (s for s in steps if fetches_code(s))
+            self.assertEqual((one["uses"], one["with"]), (two["uses"], two["with"]), name)
+            self.assertEqual(one["with"]["ref"], "${{ job.workflow_sha }}")
+
+    def test_with_no_checkout_at_all_a_rolling_release_is_put_back_and_the_lock_freed(self):
+        for name, job, take_job in self.JOBS:
+            doc = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+            self.assertEqual(doc["jobs"][take_job]["outputs"]["lock-code"], "${{ steps.take.outputs.code }}")
+            steps = self.steps(name, job)
+            copy = [s for s in steps if fetches_code(s)][0]
+            self.assertEqual(copy["env"], {"LOCK_CODE": "${{ needs.%s.outputs.lock-code }}" % take_job})
+            taken = L.run(L.TAKE)
+            self.assertEqual(taken.returncode, 0, taken.stdout + taken.stderr)
+            code = next(line for line in taken.output.splitlines() if line.startswith("code=")).removeprefix("code=")
+            self.assertLess(len(code), 100_000)   # one environment string holds 128 KiB on Linux
+            end = script_of(next(s for s in steps if s.get("name") == "Release the release lock"))
+            # The action runs from the restored files, not from this repository's.
+            end, moved = re.subn(r"^export GITHUB_ACTION_PATH=.*$", 'export GITHUB_ACTION_PATH="$PWD/_gh/actions/release-lock"', end, flags=re.M)
+            self.assertEqual(moved, 1)
+            restore = copy["run"] + "\ncmp _gh/actions/release-lock/lock.sh " + str(ACTION_DIR / "lock.sh") + "\ntest -s _gh/actions/release-lock/action.yml\n"
+            for token in (L.TOKEN, ""):   # the put-back finds its record with no token output too
+                out = L.run(restore + end, keys={L.BACKEND: L.mine("rolling", previous=L.PREV)}, checkout=False, LOCK_CODE=code, LOCK_TOKEN=token, GH_TOKEN="gh")
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                for svc, td in L.PREV.items():
+                    self.assertIn(f"--service {svc} --task-definition {td}", out.calls)
+                self.assertEqual(out.keys, {}, name)
+
+    def test_a_missing_or_broken_copy_leaves_the_checkouts_to_run(self):
+        for name, job, _ in self.JOBS:
+            copy = [s for s in self.steps(name, job) if fetches_code(s)][0]
+            for code in ("", "bm90IGEgdGFy"):
+                out = L.run(copy["run"] + "\ntest ! -e _gh\n", checkout=False, LOCK_CODE=code)
+                self.assertEqual((out.returncode, out.output), (0, ""), out.stdout + out.stderr)
+                self.assertIn("::warning::", out.stdout)
+
+    def test_the_put_back_mode_runs_in_a_failed_or_cancelled_job_and_no_other_mode_does(self):
+        self.assertEqual(ACTION["runs"]["steps"][0]["if"], "${{ inputs.mode == 'put-back' || success() }}")
 
 
 if __name__ == "__main__":

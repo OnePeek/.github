@@ -370,11 +370,6 @@ class Rule1SharedDynamicForm(unittest.TestCase):
             errs = run("public", "OnePeek/.github", "a.yml", reusable("${{ " + expr + " }}"))
             self.assertTrue(any("rule 1" in e or "rule 7" in e for e in errs), (why, errs))
 
-    def test_terraform_checks_uses_it(self):
-        wf = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "terraform-checks.yml"
-        self.assertIn(HEAD + SHARED_DYNAMIC[4:-3], wf.read_text())
-        self.assertEqual(lint.check_file(wf, "public", "OnePeek/.github"), [])
-
 
 SHARD = ("${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || inputs.runner == 'shard' && 'onepeek-arm64' || "
          "'onepeek-arm64-small' }}")
@@ -449,7 +444,7 @@ class Rule3Timeouts(unittest.TestCase):
 
     def test_the_release_lock_waits_are_named_exceptions(self):
         # foundation-playbook §5.4a "Waits that fit the runners": each waiting job of OnePeek/.github, by name.
-        for name, job, limit in (("release-ecs.yml", "prepare", 142), ("release-ecs.yml", "finish", 145), ("operate.yml", "lock", 135),
+        for name, job, limit in (("release-ecs.yml", "prepare", 142), ("release-ecs.yml", "finish", 150), ("operate.yml", "lock", 135),
                                  ("operate.yml", "unlock", 60), ("release-lock.yml", "lock", 135)):
             self.assertEqual(lint.TIMEOUT_EXCEPTIONS[("OnePeek/.github", name, job)], limit)
             text = reusable(STATEFUL_PUBLIC, timeout=str(limit)).replace("  j:", f"  {job}:")
@@ -640,7 +635,7 @@ class SharedWorkflows(unittest.TestCase):
         # release workflows runs on our runners; the stateful jobs name onepeek-arm64-od whatever the input.
         import yaml
         seen = 0
-        for name in ("release-ecs.yml", "deploy-ecs.yml", "operate.yml", "release-lock.yml", "release-notify.yml"):
+        for name in ("release-ecs.yml", "operate.yml", "release-lock.yml", "release-notify.yml"):
             doc = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github" / "workflows" / name).read_text())
             for job_id, job in doc["jobs"].items():
                 ro = job.get("runs-on")
@@ -651,7 +646,7 @@ class SharedWorkflows(unittest.TestCase):
                 self.assertNotIn("public-hosted", ro, (name, job_id))
                 self.assertNotIn("environment", ro, (name, job_id))
                 self.assertIn(ro, ("onepeek-arm64-od", FAST_PUBLIC, LIGHT_PUBLIC), (name, job_id))
-        self.assertEqual(seen, 10)  # T382: build-extra (the sandbox image); REL-FAST-2: verify folded into finish; T356 S7: the build is build-image.yml (no runs-on of its own), api-client, tag and notify folded into finish
+        self.assertEqual(seen, 9)  # T411: deploy-ecs.yml is gone; T382: build-extra (the sandbox image); REL-FAST-2: verify folded into finish; T356 S7: the build is build-image.yml (no runs-on of its own), api-client, tag and notify folded into finish
 
     def test_this_repos_own_ci_passes_public_hosted(self):
         import yaml

@@ -8,12 +8,16 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lock_action_steps import ACTION as LOCK_ACTION, LOCK_SH, USES, fetches_code, link_gh, script_of  # noqa: E402
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 RELEASE = yaml.safe_load((WORKFLOWS / "release-ecs.yml").read_text(encoding="utf-8"))
@@ -187,11 +191,20 @@ def settled_frozen(**kw) -> str:
 
 
 def job_step(doc: dict, job: str, name: str) -> str:
-    return next(s["run"] for s in doc["jobs"][job]["steps"] if s.get("name", "").startswith(name))
+    return script_of(step_of(doc, job, name))
 
 
 def step_of(doc: dict, job: str, name: str) -> dict:
     return next(s for s in doc["jobs"][job]["steps"] if s.get("name", "").startswith(name))
+
+
+def env_of(step: dict) -> dict:
+    """A step's environment; for the lock action, action.yml's own with this step's inputs filled in."""
+    if step.get("uses") != USES:
+        return step.get("env") or {}
+    with_ = {k: v.get("default", "") for k, v in LOCK_ACTION["inputs"].items()} | step["with"]
+    return {name: re.sub(r"\$\{\{ inputs\.([\w-]+) \}\}", lambda m: str(with_[m.group(1)]), str(v))
+            for name, v in LOCK_ACTION["runs"]["steps"][0]["env"].items()}
 
 
 LOCK_JOB = {"release-ecs": "prepare", "operate": "lock", "release-lock": "lock"}
@@ -199,14 +212,19 @@ UNLOCK_JOB = {"release-ecs": "finish", "operate": "unlock"}
 TAKE = job_step(RELEASE, "prepare", "Take the release lock")
 FINISH = job_step(RELEASE, "finish", "Release the release lock")
 ACTION = job_step(LOCKWF, "lock", "Take, release, freeze or thaw")
-LIB = re.search(r"# --- release-lock begin.*?# --- release-lock end ---\n", TAKE, re.S).group(0)
+LIB = LOCK_SH
 
 
 def run(script: str, keys: dict | None = None, gh: str = "echo in_progress", frozen_by: str | None = None, files: dict | None = None,
-        git: str | None = None, stubs: dict | None = None, **extra: str):
+        git: str | None = None, stubs: dict | None = None, checkout: bool = True, **extra: str):
     """Returns the result with .keys (every key left in S3), .calls, .puts, .output, .summary, .frozen and .elapsed (wall-clock seconds)."""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
+        if checkout:
+            link_gh(root)
+        # Every app take asks for infra's releases first (infra-edge): none is running unless the test's stub says so.
+        if "release.yml/runs" not in gh:
+            gh = f'case "$*" in *workflows/release.yml/runs*) exit 0;; esac\n{gh}'
         tools = {"aws": FAKE_AWS, "gh": f'#!/bin/bash\necho "gh token=$GH_TOKEN $*" >> "{root}/calls"\n{gh}\n', **(stubs or {})}
         if git is not None:
             tools["git"] = f'#!/bin/bash\necho "git $*" >> "{root}/calls"\n{git}\n'
@@ -407,7 +425,7 @@ class Take(unittest.TestCase):
     def test_an_earlier_attempt_of_this_run_is_taken_over_without_asking_github(self):
         out = run(TAKE, keys={BACKEND: record(REPO, RUN, "1", scope="backend")}, GITHUB_RUN_ATTEMPT="2")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertNotIn("gh token", out.calls)
+        self.assertNotIn("/actions/runs/", out.calls)   # no holder's run is read; the take asks for infra's releases only
         self.assertEqual(json.loads(out.keys[BACKEND])["run_attempt"], "2")
 
     def test_the_same_attempt_of_this_run_is_not_taken_over(self):
@@ -529,15 +547,16 @@ class Remint(unittest.TestCase):
             self.assertEqual(doc["env"]["LOCK_REMINT_SECONDS"], "3000")
         for doc, wf in ((RELEASE, "release-ecs"), (OPERATE, "operate"), (LOCKWF, "release-lock")):
             take = next(s for s in doc["jobs"][LOCK_JOB[wf]]["steps"] if s.get("id") in ("take", "lock"))
-            self.assertEqual(take["env"]["LOCK_APP_PRIVATE_KEY"], "${{ secrets.AGENTS_APP_PRIVATE_KEY }}")
-            self.assertEqual(take["env"]["LOCK_APP_REPOS"], "backend-service,onepeek-web,onepeek-infra,mcp-athena")
+            take_env = env_of(take)
+            self.assertEqual(take_env["LOCK_APP_PRIVATE_KEY"], "${{ secrets.AGENTS_APP_PRIVATE_KEY }}")
+            self.assertEqual(take_env["LOCK_APP_REPOS"], "backend-service,onepeek-web,onepeek-infra,mcp-athena")
             app = next(s for s in doc["jobs"][LOCK_JOB[wf]]["steps"] if s.get("id") == "app")
-            self.assertEqual(take["env"]["LOCK_APP_REPOS"], app["with"]["repositories"].split(" #")[0])
+            self.assertEqual(take_env["LOCK_APP_REPOS"], app["with"]["repositories"].split(" #")[0])
             # Exactly actions and contents read, on exactly the four lock repos, at the mint and the re-mint (playbook §5.4a
             # "The run's GitHub reads and their grants").
             perms = {k.removeprefix("permission-"): v for k, v in app["with"].items() if k.startswith("permission-")}
             self.assertEqual(perms, {"actions": "read", "contents": "read"}, wf)
-            self.assertEqual(json.loads(take["env"]["LOCK_APP_PERMISSIONS"]), perms, wf)
+            self.assertEqual(json.loads(take_env["LOCK_APP_PERMISSIONS"]), perms, wf)
             self.assertEqual(sorted(app["with"]["repositories"].split(" #")[0].split(",")),
                              ["backend-service", "mcp-athena", "onepeek-infra", "onepeek-web"])
 
@@ -675,6 +694,8 @@ class Finish(unittest.TestCase):
         for s in [steps[0]] + steps[end + 1:]:
             self.assertNotIn("cancelled()", json.dumps(s), s.get("name") or s.get("uses"))
         for s in steps[1:end + 1]:
+            if fetches_code(s):
+                continue   # only fills _gh, which the unlock of a cancelled run needs too (T411)
             self.assertNotIn("always()", str(s.get("if", "")), s.get("name") or s.get("uses"))
         self.assertNotIn("cancelled()", json.dumps(OPERATE["jobs"]["unlock"]))
         self.assertIn("!cancelled()", steps[end]["if"])
@@ -808,8 +829,8 @@ class Wiring(unittest.TestCase):
         self.assertEqual(finish["permissions"]["issues"], "write")   # the put-back opens an issue
         for doc, name in ((RELEASE, "release-ecs"), (OPERATE, "operate")):
             rel = next(s for s in doc["jobs"][UNLOCK_JOB[name]]["steps"] if s.get("name") == "Release the release lock")
-            self.assertEqual(rel["env"]["LOCK_TOKEN"], "${{ needs.%s.outputs.token }}" % LOCK_JOB[name])
-            self.assertEqual(rel["env"]["GH_TOKEN"], "${{ github.token }}")
+            self.assertEqual(env_of(rel)["LOCK_TOKEN"], "${{ needs.%s.outputs.token }}" % LOCK_JOB[name])
+            self.assertEqual(env_of(rel)["GH_TOKEN"], "${{ github.token }}")
             self.assertEqual(doc["jobs"][LOCK_JOB[name]]["outputs"]["token"], "${{ steps.take.outputs.token }}")
 
     def test_the_finish_guard_is_skipped_when_prepare_took_no_lock(self):
@@ -819,7 +840,7 @@ class Wiring(unittest.TestCase):
 
     def test_the_lock_token_reaches_only_the_steps_that_write_or_end_the_record(self):
         uses = sorted((job, s["name"]) for job, j in RELEASE["jobs"].items() for s in j.get("steps", [])
-                      if "needs.prepare.outputs.token" in json.dumps(s.get("env", {})))
+                      if "needs.prepare.outputs.token" in json.dumps(env_of(s)))
         self.assertEqual([j for j, _ in uses], ["deploy", "deploy", "finish", "finish"])
         self.assertEqual(RELEASE_TEXT.count("needs.prepare.outputs.token"), 4)
 
@@ -843,13 +864,16 @@ class Wiring(unittest.TestCase):
             self.assertEqual((env["LOCK_WAIT_SECONDS"], env["LOCK_WAIT_CAP_SECONDS"], env["LOCK_QUEUED_WAIT_SECONDS"], env["LOCK_MIGRATE_WAIT_SECONDS"],
                               env["LOCK_POLL_SECONDS"]), ("1800", "7200", "3600", "900", "30"))
         self.assertEqual(RELEASE["jobs"]["prepare"]["timeout-minutes"], 142)   # the image lookup (T356 S7)
-        self.assertEqual(RELEASE["jobs"]["finish"]["timeout-minutes"], 145)   # verify's steps too since REL-FAST-2; the delivery probe since T230; API client, tag and notice since T356 S7
+        self.assertEqual(RELEASE["jobs"]["finish"]["timeout-minutes"], 150)   # the lock's code and the growth guard (T411); verify's steps too since REL-FAST-2; the delivery probe since T230; API client, tag and notice since T356 S7
         self.assertEqual(OPERATE["jobs"]["lock"]["timeout-minutes"], 135)
         self.assertEqual(OPERATE["jobs"]["unlock"]["timeout-minutes"], 60)
 
     def test_the_keys_are_per_environment_in_its_deploy_bucket(self):
-        self.assertIn('LOCK_BUCKET="${NAME}-deploy"', TAKE)
-        self.assertIn('LOCK_LEGACY_KEY="locks/release.json"', TAKE)
+        self.assertIn('LOCK_BUCKET="${NAME}-deploy"', LIB)
+        self.assertIn('LOCK_LEGACY_KEY="locks/release.json"', LIB)
+        for doc in (RELEASE, OPERATE):
+            for step in (s for j in doc["jobs"].values() for s in j.get("steps", []) if s.get("uses") == USES):
+                self.assertEqual((env_of(step)["NAME"], env_of(step)["ENVIRONMENT"]), ("onepeek-${{ inputs.environment }}", "${{ inputs.environment }}"))
 
     def test_the_app_secrets_are_required_and_their_token_reads_the_holders_state(self):
         for doc, wf in ((RELEASE, "release-ecs"), (OPERATE, "operate"), (LOCKWF, "release-lock")):
@@ -861,7 +885,7 @@ class Wiring(unittest.TestCase):
             self.assertTrue(app["uses"].startswith("actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510"))
             self.assertEqual(app["with"]["permission-actions"], "read")
             take = next(s for s in lock["steps"] if s.get("id") in ("take", "lock"))
-            self.assertEqual(take["env"]["LOCK_GH_TOKEN"], "${{ steps.app.outputs.token }}")
+            self.assertEqual(env_of(take)["LOCK_GH_TOKEN"], "${{ steps.app.outputs.token }}")
             self.assertEqual(lock["permissions"]["actions"], "read")
             self.assertNotIn("github.token", json.dumps(lock))
         check = job_step(RELEASE, "prepare", "The agents' GitHub App secrets are set")
@@ -928,12 +952,52 @@ class PartialReRun(unittest.TestCase):
 
 
 class SameLockEverywhere(unittest.TestCase):
-    def test_every_step_that_touches_a_key_carries_the_same_lock_functions(self):
-        steps = [s["run"] for doc in (RELEASE, OPERATE, LOCKWF) for j in doc["jobs"].values() for s in j.get("steps", []) if "lock_" in str(s.get("run", ""))]
-        blocks = {re.search(r"# --- release-lock begin.*?# --- release-lock end ---", s, re.S).group(0) for s in steps}
-        self.assertEqual(len(blocks), 1)
+    def test_no_workflow_holds_a_copy_and_every_step_that_touches_a_key_reads_the_one_file(self):
+        import check_service_list
+        self.assertEqual(check_service_list.one_lock(WORKFLOWS, WORKFLOWS.parents[1] / "actions/release-lock/lock.sh"), [])
+        callers = {}
+        for name, doc in (("release-ecs", RELEASE), ("operate", OPERATE), ("release-lock", LOCKWF)):
+            for job, j in doc["jobs"].items():
+                for s in j.get("steps", []):
+                    if s.get("uses") == USES:
+                        callers.setdefault(name, []).append((job, s["with"]["mode"]))
+                    elif ". _gh/actions/release-lock/lock.sh" in str(s.get("run", "")):
+                        callers.setdefault(name, []).append((job, "source"))
+        self.assertEqual(callers, {
+            "release-ecs": [("prepare", "take"), ("deploy", "source"), ("deploy", "source"), ("deploy", "source"),
+                            ("finish", "source"), ("finish", "phase"), ("finish", "put-back")],
+            "operate": [("lock", "take"), ("operate", "source"), ("unlock", "put-back")],
+            "release-lock": [("lock", "source")]})
+
+    def test_both_takes_run_the_same_script(self):
         self.assertIn("lock_take", ACTION)
         self.assertEqual(TAKE, job_step(OPERATE, "lock", "Take the release lock"))
+
+
+class ActionModes(unittest.TestCase):
+    """actions/release-lock (T411): what each mode refuses."""
+
+    def mode(self, held: str, **with_):
+        step = {"uses": USES, "with": {"scope": "backend", "environment": "preprod", **with_}}
+        return run(script_of(step), keys={BACKEND: held})
+
+    def test_release_frees_a_record_that_has_ended_and_refuses_one_that_has_not(self):
+        for phase in ("locked", "done"):
+            out = self.mode(mine(phase), mode="release", token=TOKEN)
+            self.assertEqual((out.returncode, out.keys), (0, {}), out.stdout + out.stderr)
+        for held in (mine("migrating", migrate_task=TASK), mine("rolling", previous=PREV)):
+            out = self.mode(held, mode="release", token=TOKEN)
+            self.assertEqual((out.returncode, out.keys), (1, {BACKEND: held}))
+            self.assertIn("mode put-back ends it", out.stdout)
+            self.assertNotIn("update-service", out.calls)
+
+    def test_phase_and_release_need_the_token_and_an_unknown_mode_or_phase_changes_nothing(self):
+        held = mine("locked")
+        for with_ in ({"mode": "phase", "phase": "done"}, {"mode": "release"}, {"mode": "phase", "phase": "ended", "token": TOKEN},
+                      {"mode": "unlock", "token": TOKEN}, {"mode": ""}):
+            out = self.mode(held, **with_)
+            self.assertEqual((out.returncode, out.keys), (1, {BACKEND: held}), with_)
+            self.assertIn("::error::", out.stdout)
 
 
 INDEX = json.dumps({"onepeek-preprod-api": {"kind": "service", "order": 1, "service": "api", "image": "backend"},
@@ -969,17 +1033,17 @@ class OperateScope(unittest.TestCase):
             self.assertNotIn("scope=", out.output)
 
     def test_the_take_uses_that_scope_and_the_infra_edge(self):
-        self.assertEqual(OPERATE_TAKE["env"]["LOCK_SCOPE"], "${{ steps.scope.outputs.scope }}")
-        self.assertEqual(OPERATE_TAKE["env"]["LOCK_INFRA_EDGE"], "1")
+        self.assertEqual(env_of(OPERATE_TAKE)["LOCK_SCOPE"], "${{ steps.scope.outputs.scope }}")
+        self.assertEqual(env_of(OPERATE_TAKE)["LOCK_INFRA_EDGE"], "1")
         self.assertEqual(OPERATE["jobs"]["lock"]["outputs"]["scope"], "${{ steps.scope.outputs.scope }}")
         for job in ("operate", "unlock"):
-            env = [s.get("env", {}) for s in OPERATE["jobs"][job]["steps"] if "lock_" in str(s.get("run", ""))]
+            env = [env_of(s) for s in OPERATE["jobs"][job]["steps"] if "lock_" in str(s.get("run", "")) or s.get("uses") == USES]
             self.assertTrue(env and all(e["LOCK_SCOPE"] == "${{ needs.lock.outputs.scope }}" for e in env), job)
         # prepare runs the infra edge's queued-or-running part too (§5.4a "Taking keys and waiting" item 4; E5), until the
         # order check's settled() is built (.github #56); no other step sets it.
-        edge = [(j, s.get("id")) for j, job in RELEASE["jobs"].items() for s in job.get("steps", []) if "LOCK_INFRA_EDGE" in (s.get("env") or {})]
+        edge = [(j, s.get("id")) for j, job in RELEASE["jobs"].items() for s in job.get("steps", []) if env_of(s).get("LOCK_INFRA_EDGE")]
         self.assertEqual(edge, [("prepare", "take")])
-        self.assertEqual(step_of(RELEASE, "prepare", "Take the release lock")["env"]["LOCK_INFRA_EDGE"], "1")
+        self.assertEqual(env_of(step_of(RELEASE, "prepare", "Take the release lock"))["LOCK_INFRA_EDGE"], "1")
 
 
 INFRA_RUNS = 'case "$*" in *workflows/release.yml/runs*) %s;; *) echo in_progress;; esac'
@@ -1265,21 +1329,21 @@ def workflow_sha_check(value: str):
 
 
 class FreezeCheckout(unittest.TestCase):
-    """Playbook §5.4a "How freeze reaches settled()": a sparse _gh/ checkout at job.workflow_sha, only under freeze, after
+    """Playbook §5.4a "How freeze reaches settled()": a sparse _gh/ checkout at job.workflow_sha, after
     a check that refuses an empty or malformed value."""
 
-    def test_the_checkout_and_its_check_exist_only_under_freeze_and_use_job_workflow_sha(self):
+    def test_the_checkout_and_its_check_run_for_every_action_and_use_job_workflow_sha(self):
         steps = LOCKWF["jobs"]["lock"]["steps"]
         gh = [s for s in steps if "_gh" in json.dumps(s.get("with", {}))]
         self.assertEqual(len(gh), 1)
         co = gh[0]
         self.assertTrue(co["uses"].startswith("actions/checkout@"))
-        self.assertEqual(co["if"], "${{ inputs.action == 'freeze' }}")
+        self.assertNotIn("if", co)   # take, release and thaw read the lock's code from it too (T411)
         self.assertEqual({k: co["with"][k] for k in ("repository", "ref", "path", "persist-credentials")},
                          {"repository": "OnePeek/.github", "ref": "${{ job.workflow_sha }}", "path": "_gh", "persist-credentials": False})
-        self.assertEqual(co["with"]["sparse-checkout"].split(), ["scripts"])
+        self.assertEqual(co["with"]["sparse-checkout"].split(), ["actions/release-lock", "scripts"])
         check = step_of(LOCKWF, "lock", "This workflow's own commit")
-        self.assertEqual(check["if"], "${{ inputs.action == 'freeze' }}")
+        self.assertNotIn("if", check)
         self.assertEqual(check["env"]["WORKFLOW_SHA"], "${{ job.workflow_sha }}")
         names = [s.get("name", s.get("uses")) for s in steps]
         self.assertLess(names.index(check["name"]), names.index(co["name"]))
