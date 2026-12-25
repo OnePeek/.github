@@ -53,6 +53,9 @@ outputs:
   token:
     description: "Mode take: names this take; pass it to every later call."
     value: ${{ steps.lock.outputs.token }}
+  code:
+    description: "Mode take: this action's own files (tar.gz, base64), so that the job that ends the lock never depends on a checkout."
+    value: ${{ steps.lock.outputs.code }}
   attempt:
     description: "Mode take: the run attempt that holds the lock, empty when none does."
     value: ${{ steps.lock.outputs.attempt }}
@@ -61,6 +64,8 @@ runs:
   using: composite
   steps:
     - id: lock
+      # put-back runs in a failed or cancelled job too; every other mode stops with its job.
+      if: ${{ inputs.mode == 'put-back' || success() }}
       # The runner's default for a workflow step, not `bash` (which adds pipefail): the code ran under this one as pasted.
       shell: bash -e {0}
       env:
@@ -89,6 +94,8 @@ runs:
             # A random token names this take; later calls get it through the job outputs and act only on a match.
             LOCK_TOKEN=$(python3 -c "import secrets;print(secrets.token_hex(16))")
             echo "token=${LOCK_TOKEN}" >> "$GITHUB_OUTPUT"
+            code=$(tar -czf - -C "${GITHUB_ACTION_PATH}" action.yml lock.sh | base64 | tr -d '\n')
+            echo "code=${code}" >> "$GITHUB_OUTPUT"
             lock_take
             echo "attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT" ;;
           phase)

@@ -1,7 +1,7 @@
 # Shared: the release locks as their own call (onepeek-docs architecture/lld/infra/foundation-playbook.md §5.4 "Shared
 # lock workflow", §5.4a), for releases that do not run release-ecs.yml or operate.yml: onepeek-infra's release.yml, which
-# calls it first (take) and last (release, with if: always() and the take's token). The lock code is the same block as in
-# release-ecs.yml and operate.yml (scripts/check_service_list.py keeps every copy identical). Only infra calls it, so the
+# calls it first (take) and last (release, with if: always() and the take's token). The lock code is the one
+# release-ecs.yml and operate.yml use, actions/release-lock/lock.sh (scripts/check_service_list.py refuses a copy). Only infra calls it, so the
 # scope input accepts only infra (§5.4a "Keys").
 # Actions:
 #   take    take every key try-or-release, in the fixed order locks/release.json (kept for infra's release preflight; apps no longer take it, T211), infra.json,

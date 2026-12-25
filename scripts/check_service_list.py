@@ -4,10 +4,10 @@
 
 Fails if the `service` choice list in .github/workflows/operate.yml is not `all` plus the services file's
 long-running services, in file order. `--write` regenerates the list. It also fails if the task-definition
-render function differs between release-ecs.yml and operate.yml (one function, delivery-pipelines §5), or if the
-release-lock functions differ between release-ecs.yml (the take in prepare, the phase writes in deploy's migrate and
-previous steps and in verify, and finish), operate.yml (lock, the phase writes in operate, and unlock) and release-lock.yml
-(one lock code, foundation-playbook §5.4, §5.4a).
+render function differs between release-ecs.yml and operate.yml (one function, delivery-pipelines §5), or if a workflow
+does not use the one release lock (foundation-playbook §5.4, §5.4a; T411): actions/release-lock/lock.sh is the only place
+that defines a lock function, the put-back or the stability wait, and every caller reads it from OnePeek/.github at its
+own commit (job.workflow_sha), as the action or by sourcing the file.
 """
 
 from __future__ import annotations
@@ -22,8 +22,11 @@ import yaml
 ONE_OFF = {"migration", "operator", "function"}
 LIST = re.compile(r"(# service-list begin\n\s*options: )\[[^\]]*\](\n\s*# service-list end)")
 BLOCK = re.compile(r"# --- render-taskdef begin[^\n]*\n(.*?)# --- render-taskdef end ---", re.S)
-LOCK = re.compile(r"# --- release-lock begin[^\n]*\n(.*?)# --- release-lock end ---", re.S)
-STABLE = re.compile(r"# --- stable-wait begin[^\n]*\n(.*?)# --- stable-wait end ---", re.S)
+DEFINES = re.compile(r"^[ \t]*(\w+)\(\) *\{", re.M)
+PASTED = re.compile(r"# --- (release-lock|stable-wait) begin")
+ACTION = "./_gh/actions/release-lock"
+SOURCE = ". _gh/actions/release-lock/lock.sh"
+LOCK_CALLERS = ("release-ecs.yml", "operate.yml", "release-lock.yml")
 
 
 def long_running(doc: dict) -> list[str]:
@@ -34,10 +37,42 @@ def blocks(text: str, marker: re.Pattern[str] = BLOCK) -> list[str]:
     return [re.sub(r"^\s+", "", b, flags=re.M) for b in marker.findall(text)]
 
 
+def one_lock(workflows: Path, lock: Path) -> list[str]:
+    """No workflow holds a pasted copy of a lock function, and every step that calls one reads the one copy."""
+    names = DEFINES.findall(lock.read_text(encoding="utf-8"))
+    problems = [f"{lock} defines {n} more than once" for n in sorted({n for n in names if names.count(n) > 1})]
+    calls = re.compile(r"(?:^|[\s;|&(!])(" + "|".join(map(re.escape, sorted(set(names)))) + r")(?=[\s;|&)]|$)", re.M)
+    used: set[str] = set()
+    for path in sorted(workflows.glob("*.yml")):
+        text = path.read_text(encoding="utf-8")
+        problems += [f"{path.name} holds a pasted {m} block; use {ACTION}" for m in sorted(set(PASTED.findall(text)))]
+        problems += [f"{path.name} defines {n}, which belongs in {lock} only" for n in sorted(set(DEFINES.findall(text)) & set(names))]
+        for job_id, job in ((yaml.safe_load(text) or {}).get("jobs") or {}).items():
+            fetched = False
+            for step in job.get("steps") or []:
+                with_, uses, run = step.get("with") or {}, str(step.get("uses", "")), str(step.get("run", ""))
+                where = f"{path.name} job {job_id}, step {step.get('name') or uses!r}"
+                if uses.startswith("actions/checkout@") and with_.get("path") == "_gh":
+                    fetched = (with_.get("repository") == "OnePeek/.github" and with_.get("ref") == "${{ job.workflow_sha }}"
+                               and "actions/release-lock" in str(with_.get("sparse-checkout", "")).split()) or fetched
+                code = "\n".join(line for line in run.splitlines() if not line.lstrip().startswith("#"))
+                action, sources, called = "release-lock" in uses, SOURCE in code, calls.search(code)
+                if action and uses != ACTION:
+                    problems.append(f"{where}: uses {uses}, not {ACTION}")
+                if called and (not sources or code.index(SOURCE) > called.start()):
+                    problems.append(f"{where}: calls {called.group(1)} without '{SOURCE}' before it")
+                if action or sources:
+                    used.add(path.name)
+                    if not fetched:
+                        problems.append(f"{where}: no earlier checkout of OnePeek/.github's actions/release-lock at job.workflow_sha into _gh")
+    return problems + [f"{f} does not use the release lock" for f in LOCK_CALLERS if f not in used]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--services-file", type=Path)
     ap.add_argument("--workflows", type=Path, default=Path(".github/workflows"))
+    ap.add_argument("--lock", type=Path, default=Path("actions/release-lock/lock.sh"))
     ap.add_argument("--write", action="store_true")
     args = ap.parse_args(argv)
     operate = args.workflows / "operate.yml"
@@ -58,22 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         problems.append("a render-taskdef block is missing")
     elif any(b != rel[0] for b in rel + ops):
         problems.append("the render-taskdef function differs between release-ecs.yml and operate.yml")
-    lock_file = args.workflows / "release-lock.yml"
-    locks = {"release-ecs.yml": blocks(release_text, LOCK), "operate.yml": blocks(text, LOCK),
-             "release-lock.yml": blocks(lock_file.read_text(encoding="utf-8"), LOCK) if lock_file.exists() else []}
-    wanted_copies = {"release-ecs.yml": 6, "operate.yml": 3, "release-lock.yml": 1}
-    if any(len(locks[f]) != n for f, n in wanted_copies.items()):
-        problems.append("release-lock blocks: release-ecs.yml needs six (take, migrate, previous, rollback, rollout end record, finish), "
-                        "operate.yml three (lock, operate, unlock), release-lock.yml one")
-    elif len({b for found in locks.values() for b in found}) != 1:
-        problems.append("the release-lock functions differ between release-ecs.yml, operate.yml and release-lock.yml")
-    # F661: the stability poll, inside every release-lock copy and once more in release-ecs.yml's rollout step.
-    stables = {"release-ecs.yml": blocks(release_text, STABLE), "operate.yml": blocks(text, STABLE),
-               "release-lock.yml": blocks(lock_file.read_text(encoding="utf-8"), STABLE) if lock_file.exists() else []}
-    if any(len(stables[f]) != n + (f == "release-ecs.yml") for f, n in wanted_copies.items()):
-        problems.append("stable-wait blocks: one in every release-lock block, plus the rollout step's in release-ecs.yml")
-    elif len({b for found in stables.values() for b in found}) != 1:
-        problems.append("the stable-wait function differs between its copies")
+    problems += one_lock(args.workflows, args.lock)
     for p in problems:
         print("::error::" + p)
     return 1 if problems else 0

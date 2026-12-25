@@ -7,11 +7,15 @@ import pathlib
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lock_action_steps import ACTION, ACTION_DIR, LOCK_SH, USES, fetches_code, link_gh, script_of  # noqa: E402
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 RELEASE = yaml.safe_load((WORKFLOWS / "release-ecs.yml").read_text(encoding="utf-8"))
@@ -25,7 +29,7 @@ ENV = {"NAME": "onepeek-preprod", "ENVIRONMENT": "preprod", "IMAGE": "backend", 
 
 
 def step(job: str, name: str) -> str:
-    return next(s["run"] for s in RELEASE["jobs"][job]["steps"] if s.get("name", "").startswith(name))
+    return script_of(step_of(job, name))
 
 
 def step_of(job: str, name: str) -> dict:
@@ -33,7 +37,11 @@ def step_of(job: str, name: str) -> dict:
 
 
 def step_condition(expr: str, ok: bool, inputs: dict, outcomes: dict, outputs: dict | None = None) -> bool:
-    """A step's `if` evaluated the way Actions does: ok is the job's status so far, outcomes the earlier steps'."""
+    return bool(step_value(expr, ok, inputs, outcomes, outputs))
+
+
+def step_value(expr: str, ok: bool, inputs: dict, outcomes: dict, outputs: dict | None = None):
+    """An expression of a step evaluated the way Actions does: ok is the job's status so far, outcomes the earlier steps'."""
     e = expr.strip()
     e = e[3:-2] if e.startswith("${{") else e
     e = re.sub(r"steps\.([\w-]+)\.outcome", lambda m: repr(outcomes.get(m.group(1), "skipped")), e)
@@ -42,7 +50,7 @@ def step_condition(expr: str, ok: bool, inputs: dict, outcomes: dict, outputs: d
     e = e.replace("success()", repr(ok)).replace("always()", "True").replace("!cancelled()", "True")
     e = e.replace("&&", " and ").replace("||", " or ")
     e = re.sub(r"!(?!=)", " not ", e)
-    return bool(eval(e, {"__builtins__": {}}))  # noqa: S307  (the workflow's own expressions, in a test)
+    return eval(e, {"__builtins__": {}})  # noqa: S307  (the workflow's own expressions, in a test)
 
 
 def needs_of(job: str) -> list[str]:
@@ -55,6 +63,7 @@ def run_step(script: str, aws: str, extra_env: dict[str, str] | None = None, fil
     """Returns the result, every stub call, and what the step wrote to GITHUB_OUTPUT (and GITHUB_STEP_SUMMARY)."""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
+        link_gh(root)
         stubs = {"aws": aws, "docker": "", "cosign": "", "curl": "", "sha256sum": "", "tar": "", **(extra_stubs or {})}
         for tool, body in stubs.items():
             f = root / tool
@@ -116,7 +125,7 @@ events = [{"createdAt": "2026-11-14T22:%02d:00Z" % i, "message": "(service %s) e
 print(json.dumps({"services": [{"serviceName": svc, "deployments": deployments, "events": events}], "failures": []}))
 """
 DESCRIBE = """*"describe-services"*"--output json"*) python3 ds.py "$@";;"""
-STABLE_FN = re.search(r"# --- stable-wait begin[^\n]*\n.*?# --- stable-wait end ---\n", step("deploy", "Verify, render, register and update each order"), re.S).group(0)
+STABLE_FN = re.search(r"# --- stable-wait begin[^\n]*\n.*?# --- stable-wait end ---\n", LOCK_SH, re.S).group(0)
 
 
 IN_ECR = f"echo {DIGEST}"
@@ -547,9 +556,10 @@ class Rolling(unittest.TestCase):
 
     def test_verify_writes_done_after_a_clean_watch_and_locked_after_a_stable_rollback(self):
         end = step("finish", "Record the end in the release lock")
+        phase_of = step_of("finish", "Record the end in the release lock")["with"]["phase"]
         for watch, phase in (("success", "done"), ("failure", "locked")):
             held = L.mine("rolling", previous=L.PREV)
-            out = L.run(end, keys={L.BACKEND: held}, LOCK_TOKEN=L.TOKEN, WATCH=watch)
+            out = L.run(end, keys={L.BACKEND: held}, LOCK_TOKEN=L.TOKEN, PHASE=step_value(phase_of, True, {}, {"watch": watch}))
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             rec = json.loads(out.keys[L.BACKEND])
             self.assertEqual(rec["phase"], phase)
@@ -1988,6 +1998,8 @@ class JobGraph(unittest.TestCase):
                 # guard is its first step (always(): it also gates the record), so nothing runs before it either way
                 steps = steps[1:next(i for i, s in enumerate(steps) if s.get("id") == "rollback") - 1]
             for s in steps:
+                if name == "finish" and fetches_code(s):
+                    continue   # only fills _gh, for the unlock, which always runs (T411): it changes nothing, so it gates nothing
                 if s.get("name", "").startswith(RolloutPhases.NAME):
                     continue   # a read-only summary (RolloutPhases): it changes nothing, so it gates nothing
                 self.assertNotRegex(str(s.get("if", "")), r"always\(\)|cancelled\(\)", f"{name}: {s.get('name') or s.get('uses')}")
@@ -2076,7 +2088,9 @@ class VerifyRollsBack(unittest.TestCase):
         names = [s.get("id") or s.get("name", "") for s in steps]
         end = names.index(next(n for n in names if n.startswith("Record the end in the release lock")))
         for s in steps[1:end + 1]:
-            if s.get("name", "") != "Open an issue naming the failure":   # runs only after the rollback, itself gated
+            if fetches_code(s):   # the lock's code, for the unlock too, so whatever happened (T411)
+                self.assertIn("always()", s["if"], s["name"])
+            elif s.get("name", "") != "Open an issue naming the failure":   # runs only after the rollback, itself gated
                 self.assertIn("env.VERIFY_RUNS == 'true'", s["if"], s.get("name") or s.get("id"))
         unlock = next(i for i, s in enumerate(steps) if s.get("name", "").startswith("Release the release lock"))
         after = [s.get("name") or s.get("uses") for s in steps[end + 1:unlock + 1]]
@@ -2091,6 +2105,83 @@ class VerifyRollsBack(unittest.TestCase):
             gate = "success()" if ("clients/typescript" in str(s) or s.get("id") == "tag") else "always()"
             self.assertIn(gate, s["if"], label)
         self.assertEqual(steps[-1]["name"], "One release notice to Slack")
+
+
+class LockCodeReachesTheLastJob(unittest.TestCase):
+    """T411: the job that ends the lock (finish, unlock) reads the lock's code from a checkout. One failed fetch is
+    retried and changes nothing else; when both fail, the take's own copy (a job output) ends the lock."""
+
+    JOBS = (("release-ecs.yml", "finish", "prepare"), ("operate.yml", "unlock", "lock"))
+    NAMES = ("lock-code", "lock-code-again", "the take's copy")
+
+    def steps(self, name: str, job: str) -> list[dict]:
+        return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"][job]["steps"]
+
+    def walk(self, steps: list[dict], *fetches: str) -> tuple[list[str], bool, bool]:
+        """Runs the fetch steps with these results: which of them ran, whether the job is still green, and whether _gh is filled."""
+        ok, outcomes, ran, filled = True, {}, [], False
+        for step, name in zip([s for s in steps if fetches_code(s)], self.NAMES, strict=True):
+            if not step_condition(step["if"], ok, {}, outcomes):
+                continue
+            result = fetches[len(ran)]
+            ran.append(name)
+            outcomes[step.get("id", name)] = result
+            filled = filled or result == "success"
+            ok = ok and (result == "success" or step.get("continue-on-error") is True)
+        return ran, ok, filled
+
+    def test_a_failed_first_checkout_is_retried_and_a_second_failure_uses_the_takes_copy(self):
+        for name, job, _ in self.JOBS:
+            steps = self.steps(name, job)
+            self.assertEqual(self.walk(steps, "success"), (["lock-code"], True, True), name)
+            for bad in ("failure", "cancelled"):
+                self.assertEqual(self.walk(steps, bad, "success"), (["lock-code", "lock-code-again"], True, True), name)
+                self.assertEqual(self.walk(steps, bad, bad, "success"), (list(self.NAMES), True, True), name)
+            # With no code at all the job is red, never silently green.
+            self.assertEqual(self.walk(steps, "failure", "failure", "failure"), (list(self.NAMES), False, False), name)
+
+    def test_the_code_is_fetched_before_any_step_that_needs_it_and_the_same_way_twice(self):
+        for name, job, _ in self.JOBS:
+            steps = self.steps(name, job)
+            last = max(i for i, s in enumerate(steps) if fetches_code(s))
+            first = min(i for i, s in enumerate(steps) if s.get("uses") == USES or "_gh/actions/release-lock/lock.sh" in str(s.get("run", "")) and not fetches_code(s))
+            self.assertLess(last, first, name)
+            one, two, _copy = (s for s in steps if fetches_code(s))
+            self.assertEqual((one["uses"], one["with"]), (two["uses"], two["with"]), name)
+            self.assertEqual(one["with"]["ref"], "${{ job.workflow_sha }}")
+
+    def test_with_both_checkouts_failed_a_rolling_release_is_still_put_back_and_the_lock_freed(self):
+        for name, job, take_job in self.JOBS:
+            doc = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+            self.assertEqual(doc["jobs"][take_job]["outputs"]["lock-code"], "${{ steps.take.outputs.code }}")
+            steps = self.steps(name, job)
+            copy = [s for s in steps if fetches_code(s)][-1]
+            self.assertEqual(copy["env"], {"LOCK_CODE": "${{ needs.%s.outputs.lock-code }}" % take_job})
+            taken = L.run(L.TAKE)
+            self.assertEqual(taken.returncode, 0, taken.stdout + taken.stderr)
+            code = next(line for line in taken.output.splitlines() if line.startswith("code=")).removeprefix("code=")
+            self.assertLess(len(code), 100_000)   # one environment string holds 128 KiB on Linux
+            end = script_of(next(s for s in steps if s.get("name") == "Release the release lock"))
+            # The action runs from the restored files, not from this repository's.
+            end, moved = re.subn(r"^export GITHUB_ACTION_PATH=.*$", 'export GITHUB_ACTION_PATH="$PWD/_gh/actions/release-lock"', end, flags=re.M)
+            self.assertEqual(moved, 1)
+            restore = copy["run"] + "\ncmp _gh/actions/release-lock/lock.sh " + str(ACTION_DIR / "lock.sh") + "\ntest -s _gh/actions/release-lock/action.yml\n"
+            for token in (L.TOKEN, ""):   # the put-back finds its record with no token output too
+                out = L.run(restore + end, keys={L.BACKEND: L.mine("rolling", previous=L.PREV)}, checkout=False, LOCK_CODE=code, LOCK_TOKEN=token, GH_TOKEN="gh")
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                for svc, td in L.PREV.items():
+                    self.assertIn(f"--service {svc} --task-definition {td}", out.calls)
+                self.assertEqual(out.keys, {}, name)
+
+    def test_no_copy_from_the_take_fails_with_the_reason(self):
+        for name, job, _ in self.JOBS:
+            copy = [s for s in self.steps(name, job) if fetches_code(s)][-1]
+            out = L.run(copy["run"], checkout=False, LOCK_CODE="")
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("::error::OnePeek/.github could not be checked out twice", out.stdout)
+
+    def test_the_put_back_mode_runs_in_a_failed_or_cancelled_job_and_no_other_mode_does(self):
+        self.assertEqual(ACTION["runs"]["steps"][0]["if"], "${{ inputs.mode == 'put-back' || success() }}")
 
 
 if __name__ == "__main__":

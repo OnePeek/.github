@@ -174,6 +174,7 @@ jobs:
       image-commit: ${{ steps.image.outputs.commit }}
       attempt: ${{ steps.take.outputs.attempt }}
       token: ${{ steps.take.outputs.token }}
+      lock-code: ${{ steps.take.outputs.code }} # the lock's own code, for the last job when it cannot check it out
       skip: ${{ steps.order.outputs.skip }}
       version: ${{ steps.v.outputs.version }}
       commit: ${{ steps.v.outputs.commit }}
@@ -1338,7 +1339,7 @@ jobs:
     # the deployment record 10 and the unlock 40 (migrate wait 15, put-back 20), the API client 1 + 2 + 6 + 3 = 12, the
     # tag 1 and the notice 1 + 1 = 2 (T356 S7), with 11 minutes for the short steps that have no limit of their own
     # (RV-111 N1). A named TIMEOUT_EXCEPTIONS entry (playbook §5.4a).
-    timeout-minutes: 145
+    timeout-minutes: 148
     permissions:
       contents: write # the version tag step (REL-AUTOTAG)
       id-token: write
@@ -1388,6 +1389,8 @@ jobs:
       - name: OnePeek/.github at this workflow's commit (the release lock)
         id: lock-code
         if: ${{ always() }}
+        continue-on-error: true   # else one failed fetch would skip or roll back everything after it, although the retry works
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: OnePeek/.github
@@ -1398,7 +1401,10 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: OnePeek/.github once more (only when the first checkout failed)
+        id: lock-code-again
         if: ${{ always() && steps.lock-code.outcome != 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: OnePeek/.github
@@ -1408,6 +1414,21 @@ jobs:
             actions/release-lock
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: The release lock's code from the take's job (only when both checkouts failed)
+        if: ${{ always() && steps.lock-code.outcome != 'success' && steps.lock-code-again.outcome != 'success' }}
+        timeout-minutes: 1
+        env:
+          LOCK_CODE: ${{ needs.prepare.outputs.lock-code }}
+        run: |
+          # Without the code nothing puts the services back, and a record left rolling stops every later release.
+          if [ -z "${LOCK_CODE}" ]; then
+            echo "::error::OnePeek/.github could not be checked out twice and the take's job passed no lock code on (its take never finished, so nothing was rolled out). The next release takes the lock over once this run has ended."
+            exit 1
+          fi
+          rm -rf _gh/actions/release-lock
+          mkdir -p _gh/actions/release-lock
+          printf '%s' "${LOCK_CODE}" | base64 -d | tar -xzf - -C _gh/actions/release-lock
+          echo "::warning::OnePeek/.github could not be checked out twice; the release lock's code is the take's own copy."
       - name: Baseline readiness through the edge (backend /api/status, web /sign-in), when verify runs
         id: ready
         if: ${{ env.VERIFY_RUNS == 'true' }}
