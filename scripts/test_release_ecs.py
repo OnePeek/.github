@@ -441,7 +441,8 @@ class DbBootstrap(unittest.TestCase):
     def test_it_runs_before_migrate_and_a_failure_stops_the_release(self):
         deploy = RELEASE["jobs"]["deploy"]
         self.assertIn("db-bootstrap", deploy["needs"])
-        self.assertIn("(!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success')", deploy["if"])
+        self.assertIn("(!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success' || "
+                      "(needs.db-bootstrap.result == 'skipped' && needs.prepare.outputs.db-bootstrap == 'skip'))", deploy["if"])
         self.assertIn("!contains(needs.*.result, 'failure')", deploy["if"])
 
     def test_it_and_the_fallback_build_are_the_only_jobs_that_are_not_jobs_of_ours(self):
@@ -452,6 +453,143 @@ class DbBootstrap(unittest.TestCase):
 
     def test_it_never_runs_in_a_dry_run(self):
         self.assertIn("!inputs.dry-run", self.job["if"])
+
+
+class DbBootstrapFingerprint(unittest.TestCase):
+    """T411: db-bootstrap is skipped only when everything it reads equals what the last good release ran it with. The step
+    runs for real on a small git repository; aws and gh are stand-ins."""
+
+    INFRA, OTHER = "c" * 40, "d" * 40
+    INDEX = {"onepeek-preprod-api": {"image": "backend", "kind": "service", "order": 1, "service": "api"},
+             "onepeek-preprod-worker": {"image": "backend", "kind": "service", "order": 1, "service": "worker"},
+             "onepeek-preprod-pgbouncer": {"image": "backend", "kind": "daemon", "order": 0, "service": "pgbouncer"},
+             "migrate": {"image": "backend", "kind": "one-off", "order": 0, "service": "migrate"},
+             "onepeek-preprod-web": {"image": "web", "kind": "service", "order": 1, "service": "web"}}
+    PATHS = (".dockerignore", "Dockerfile", "pyproject.toml", "uv.lock", "app/__init__.py", "app/modules/__init__.py", "app/platform/db.py",
+             "app/modules/a/__init__.py", "app/modules/a/module.py", "app/modules/a/service.py", "app/modules/a/migrations/mongo.py")
+
+    def decide(self, tags: dict | None = None, change: str = "", remove: str = "", head: str = INFRA, called: str = INFRA,
+               infra_run: str = "success", fails: str = "", gh_fails: str = "", services: str = "services: 1", index: dict | None = None,
+               token: str = "app"):
+        """(decision, fingerprint, printed text). `tags`: service -> its running fingerprint tag, None for no tag."""
+        script = "git init -q . && git config user.email t@t && git config user.name t\n"
+        for path in self.PATHS:
+            script += f"mkdir -p $(dirname {path}); echo {path}{' changed' if path == change else ''} > {path}\n"
+        script += (f"rm {remove}\n" if remove else "") + "git add app .dockerignore Dockerfile pyproject.toml uv.lock 2>/dev/null || git add app\n"
+        script += "git commit -q -m c\n" + step("prepare", "db-bootstrap, run or skip")
+        described = "\n".join(
+            f"""*"describe-task-definition --task-definition td/{svc} "*) echo '{json.dumps({"tags": [{"key": "commit", "value": COMMIT}] + ([{"key": "db-bootstrap-fingerprint", "value": tag}] if tag else [])})}';;"""
+            for svc, tag in (tags or {}).items())
+        aws = f"""case "$*" in
+{fails or "none-of-these"}) echo AccessDenied >&2; exit 254;;
+*taskdef/index.json*) echo '{json.dumps(self.INDEX if index is None else index)}';;
+*"s3 cp s3://onepeek-preprod-deploy/services.preprod.yaml -") echo '{services}';;
+*"s3 cp"*) echo '{{}}';;
+*"--services api "*) echo td/api;;
+*"--services worker "*) echo td/worker;;
+{described}
+*) echo "unexpected aws $*" >&2; exit 9;;
+esac"""
+        gh = f"""case "$GH_TOKEN $*" in
+{gh_fails or "none-of-these"}) echo HTTP 404 >&2; exit 1;;
+"app api repos/OnePeek/onepeek-infra/commits/release "*) echo {head};;
+"run api repos/OnePeek/backend-service/actions/runs/77/attempts/1") echo '{json.dumps({"referenced_workflows": [
+            {"path": "OnePeek/.github/.github/workflows/release-ecs.yml@x", "sha": "e" * 40},
+            {"path": "OnePeek/onepeek-infra/.github/workflows/db-bootstrap.yml@release", "sha": called, "ref": "refs/heads/release"}]})}';;
+"app api repos/OnePeek/onepeek-infra/actions/workflows/release.yml/runs?branch=release&head_sha={head}&per_page=1") echo '{json.dumps({"workflow_runs": [{"conclusion": infra_run}] if infra_run else []})}';;
+*) echo "unexpected gh $GH_TOKEN $*" >&2; exit 9;;
+esac"""
+        out, _, output = run_step(script, aws, {"RUN_TOKEN": "run", "INFRA_TOKEN": token, "GITHUB_REPOSITORY": "OnePeek/backend-service",
+                                                "GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "1"}, extra_stubs={"gh": gh})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("unexpected", out.stderr)
+        values = dict(line.split("=", 1) for line in output.splitlines())
+        return values["decision"], values["fingerprint"], out.stdout
+
+    def now(self, **kw) -> str:
+        return self.decide({"api": None, "worker": None}, **kw)[1]
+
+    def test_equal_on_every_running_service_skips(self):
+        want = self.now()
+        self.assertRegex(want, r"^[0-9a-f]{64}\.c{40}\.[0-9a-f]{64}$")
+        self.assertLessEqual(len(want), 256)  # an ECS tag value's limit
+        decision, fingerprint, text = self.decide({"api": want, "worker": want})
+        self.assertEqual((decision, fingerprint), ("skip", want))
+        self.assertIn("db-bootstrap is skipped", text)
+
+    def test_a_missing_tag_runs_and_records_the_fingerprint(self):
+        want = self.now()
+        for tags in ({"api": None, "worker": None}, {"api": want, "worker": None}, {"api": want, "worker": "an older form"}):
+            decision, fingerprint, _ = self.decide(tags)
+            self.assertEqual((decision, fingerprint), ("run", want), tags)
+
+    def test_a_change_in_either_half_runs(self):
+        old = self.now()
+        tags = {"api": old, "worker": old}
+        for path in self.PATHS:
+            decision, fingerprint, text = self.decide(tags, change=path)
+            if path == "app/modules/a/service.py":  # a module's own code: db-bootstrap never runs it
+                self.assertEqual((decision, fingerprint), ("skip", old))
+                continue
+            self.assertEqual(decision, "run", path)
+            self.assertNotEqual(fingerprint, old, path)
+            self.assertIn("backend code", text)
+        decision, fingerprint, text = self.decide(tags, head=self.OTHER, called=self.OTHER)
+        self.assertEqual((decision, fingerprint.split(".")[1]), ("run", self.OTHER))
+        self.assertIn("infra release", text)
+        # Infra applied again at the same commit with another services file.
+        decision, _, text = self.decide(tags, services="services: 2")
+        self.assertEqual(decision, "run")
+        self.assertIn("published files", text)
+
+    def test_anything_unreadable_runs(self):
+        old = self.now()
+        tags = {"api": old, "worker": old}
+        # An input that cannot be read: run, and no tag, so the next release runs it too.
+        for kw in ({"gh_fails": '"app "*'}, {"gh_fails": '"run "*'}, {"token": ""}, {"head": "null"}, {"fails": "*services.preprod.yaml*"},
+                   {"fails": "*run/db-bootstrap.json*"}, {"remove": "uv.lock"}, {"remove": "app/modules/a/module.py"}):
+            decision, fingerprint, _ = self.decide(tags, **kw)
+            self.assertEqual((decision, fingerprint), ("run", ""), kw)
+        # The running services that cannot be read, or are not there: run; the inputs are certain, so the tag is written.
+        for kw in ({"fails": "*describe-services*"}, {"fails": "*describe-task-definition*"}, {"fails": "*index.json*"}, {"index": {}}):
+            decision, fingerprint, _ = self.decide(tags, **kw)
+            self.assertEqual((decision, fingerprint), ("run", old), kw)
+
+    def test_infra_moving_during_a_release_never_ends_in_a_wrong_skip(self):
+        # Moved between the start of this run (GitHub fixed db-bootstrap.yml then) and this read: no fingerprint at all.
+        old = self.now()
+        moved = self.decide({"api": old, "worker": old}, head=self.OTHER, called=self.INFRA)
+        self.assertEqual(moved[:2], ("run", ""))
+        # The commit's own infra release failed or still runs: its settings may not be applied yet.
+        for conclusion in ("failure", "cancelled", "", None):
+            self.assertEqual(self.decide({"api": old, "worker": old}, infra_run=conclusion)[:2], ("run", ""), conclusion)
+        # Moved after this read: the tag deploy writes is prepare's value, so the next release sees another commit.
+        self.assertEqual(RELEASE["jobs"]["prepare"]["outputs"]["db-bootstrap-fingerprint"], "${{ steps.dbfp.outputs.fingerprint }}")
+        roll = step_of("deploy", "Verify, render, register and update each order")
+        self.assertEqual(roll["env"]["DB_BOOTSTRAP_FINGERPRINT"], "${{ needs.prepare.outputs.db-bootstrap-fingerprint }}")
+        self.assertEqual(self.decide({"api": old, "worker": old}, head=self.OTHER, called=self.OTHER)[0], "run")
+
+    def test_the_step_never_fails_the_release_and_runs_only_for_a_migrating_release(self):
+        names = [s.get("name", "") for s in RELEASE["jobs"]["prepare"]["steps"]]
+        at = lambda start: next(i for i, n in enumerate(names) if n.startswith(start))  # noqa: E731
+        self.assertLess(at("Take the release lock"), at("A fresh App token for infra"))
+        self.assertLess(at("A fresh App token for infra"), at("db-bootstrap, run or skip"))
+        for name in ("A fresh App token for infra", "db-bootstrap, run or skip"):
+            st = step_of("prepare", name)
+            self.assertIs(st["continue-on-error"], True)
+            self.assertEqual(st["if"], "${{ steps.order.outputs.skip != 'true' && inputs.migrate && !inputs.dry-run }}")
+
+    def test_the_roll_tags_every_service_revision_or_none(self):
+        aws = """case "$*" in *"s3 cp"*) echo '{"family": "f", "containerDefinitions": [{"name": "c"}]}';; esac"""
+        roll = step("deploy", "Verify, render, register and update each order")
+        script = roll.split('if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: rendered')[0] + "cat td-api.json; echo; cat td-worker.json; echo\n"
+        for value in ("f.p.v", ""):
+            out, _, _ = run_step(script, aws, {"IMAGE_REF": REF, "SIGNING_KEY": "k", "DRY_RUN": "true", "GITHUB_RUN_ID": "9", "ALLOW_DROP": "", "VERSION": "",
+                                               "ORDERS": '[["api", "worker"]]', "DB_BOOTSTRAP_FINGERPRINT": value})  # fmt: skip
+            self.assertEqual(out.returncode, 0, out.stderr)
+            for line in out.stdout.strip().splitlines()[-2:]:
+                want = {"commit": COMMIT, "release-run": "9", **({"db-bootstrap-fingerprint": value} if value else {})}
+                self.assertEqual({t["key"]: t["value"] for t in json.loads(line)["tags"]}, want)
 
 
 import test_release_lock as L  # noqa: E402  (the fake S3 and ECS of the release-lock tests)
@@ -1887,12 +2025,14 @@ class JobGraph(unittest.TestCase):
 
     @staticmethod
     def _simulate(image: str, migrate: bool, dry_run: bool, found: bool = True, build: str = "success",
-                  extra: str = "", build_extra: str = "success") -> list[str]:
-        """Evaluates every job's needs and `if` the way Actions does, with every job that runs succeeding (build, build-extra: their result)."""
+                  extra: str = "", build_extra: str = "success", bootstrap: str = "success", decision: str = "run") -> list[str]:
+        """Evaluates every job's needs and `if` the way Actions does, with every job that runs succeeding (build, build-extra,
+        db-bootstrap: their result). `decision` is prepare's db-bootstrap output."""
         attempt = 1
         inputs = {"image": image, "migrate": migrate, "dry-run": dry_run, "environment": "preprod", "extra-images": extra}
         result: dict[str, str] = {}
-        outputs = {"prepare": {"skip": "false", "attempt": str(attempt), "found": "true" if found or dry_run else "false"},
+        outputs = {"prepare": {"skip": "false", "attempt": str(attempt), "found": "true" if found or dry_run else "false",
+                               "db-bootstrap": decision},
                    "deploy": {"previous": ""}}
 
         def evaluate(expr: str) -> bool:
@@ -1914,7 +2054,7 @@ class JobGraph(unittest.TestCase):
                 go = evaluate(job["if"])
             else:  # the implicit success(): every needed job succeeded
                 go = all(result[n] == "success" for n in needs_of(name))
-            result[name] = {"build": build, "build-extra": build_extra}.get(name, "success") if go else "skipped"
+            result[name] = {"build": build, "build-extra": build_extra, "db-bootstrap": bootstrap}.get(name, "success") if go else "skipped"
             if go:
                 ran.append(name)
         return ran
@@ -1930,6 +2070,19 @@ class JobGraph(unittest.TestCase):
             # A dry run reads the recorded release back and builds and deploys nothing live.
             self.assertEqual(self._simulate(image, True, True), ["prepare", "deploy", "finish"], image)
             self.assertEqual(self._simulate(image, True, True, found=False), ["prepare", "deploy", "finish"], image)
+
+    def test_deploy_runs_after_a_db_bootstrap_skip_and_never_after_a_failure(self):
+        for found in (True, False):
+            build = [] if found else ["build"]
+            self.assertEqual(self._simulate("backend", True, False, found=found, decision="skip"), ["prepare", *build, "deploy", "finish"])
+            # Anything but `skip` runs it, the empty output of a step that did not finish included.
+            for decision in ("run", ""):
+                self.assertEqual(self._simulate("backend", True, False, found=found, decision=decision),
+                                 ["prepare", *build, "db-bootstrap", "deploy", "finish"], decision)
+                # Run and failed, cancelled, or skipped for any other reason: nothing is deployed, finish still runs.
+                for bad in ("failure", "cancelled", "skipped"):
+                    self.assertEqual(self._simulate("backend", True, False, found=found, decision=decision, bootstrap=bad),
+                                     ["prepare", *build, "db-bootstrap", "finish"], bad)
 
     def test_a_failed_build_stops_before_db_bootstrap_and_deploy_and_finish_still_runs(self):
         for build in ("failure", "cancelled"):

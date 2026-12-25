@@ -6,7 +6,8 @@
 # prepare (the cross-repo release lock and the order check, playbook §5.4; the version; T356 S7: the tested image of
 # this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml; beside it
 # build-extra, the sandbox image, only when the caller names extra-images), db-bootstrap (backend only;
-# a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, assets, the
+# a call of infra's reusable workflow under its own role, so it stays a job of its own; skipped when nothing it reads
+# changed since the last good release, T411), deploy (migrate, assets, the
 # rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
 # check; then, always, the deployment record and the unlock; one job since REL-FAST-2; after it, in the same job since
 # T356 S7, the API client and the version tag after a clean release, and the notice).
@@ -180,6 +181,9 @@ jobs:
       commit: ${{ steps.v.outputs.commit }}
       images: ${{ steps.v.outputs.images }}
       started: ${{ steps.v.outputs.started }}
+      # skip only when every input of db-bootstrap equals what the last good release ran it with; empty and `run` both run it
+      db-bootstrap: ${{ steps.dbfp.outputs.decision }}
+      db-bootstrap-fingerprint: ${{ steps.dbfp.outputs.fingerprint }} # empty when an input is not certain: no tag, so the next release runs it
     steps:
       - name: Prod is promote-only (promote.yml, UC-DEL-003); this workflow deploys preprod
         env:
@@ -351,6 +355,127 @@ jobs:
           images=$(python3 -c "import json,os;print(json.dumps([os.environ['IMAGE']]+[x for x in os.environ['EXTRA'].replace(',',' ').split() if x]))")
           { echo "version=${version}"; echo "commit=${commit}"; echo "images=${images}"; echo "started=$(date +%s)"; } >> "$GITHUB_OUTPUT"
           echo "Release of ${commit} (version ${version}) to ${ENVIRONMENT} started." >> "$GITHUB_STEP_SUMMARY"
+      # db-bootstrap only when something it reads changed (T411). A fresh App token, because the take may have waited longer
+      # than the first one lasts. No token means run, never a stopped release.
+      - name: A fresh App token for infra's release branch (for the db-bootstrap fingerprint)
+        id: infra-read
+        if: ${{ steps.order.outputs.skip != 'true' && inputs.migrate && !inputs.dry-run }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.AGENTS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AGENTS_APP_PRIVATE_KEY }}
+          owner: OnePeek
+          repositories: onepeek-infra
+          permission-actions: read
+          permission-contents: read
+      - name: db-bootstrap, run or skip (its inputs against the running services' db-bootstrap-fingerprint tag)
+        # The fingerprint is <backend sha256>.<infra release commit>.<published files sha256>, 170 of the 256 characters a
+        # tag value may have:
+        #   backend: what `app-run db-bootstrap` is built from and imports: the image recipe, the lock file, app/platform and
+        #     the module catalogue (each module's __init__.py, module.py and migrations/mongo.py, which say who needs Mongo);
+        #   infra: the release branch's commit (db-bootstrap.yml, its scripts and the settings Terraform publishes);
+        #   files: the services file, task template and run settings as infra's last apply published them.
+        # Skip only when every service of this image runs a revision tagged with exactly this value, the last good release's.
+        # It is read here, before db-bootstrap runs, and never again: if infra moves afterwards the tag names the older
+        # commit, so the next release runs. It is left empty (run, and no tag) when anything is unreadable, when the
+        # db-bootstrap.yml this run was started with is not the branch's commit (GitHub fixes it at the start of the run, the
+        # scripts are read later), or when that commit's infra release did not end green (its settings may not be applied).
+        # Not covered, because this role may not read them: a login or secret slot changed by hand. migrate still refuses
+        # when its login is missing (exit 3).
+        id: dbfp
+        if: ${{ steps.order.outputs.skip != 'true' && inputs.migrate && !inputs.dry-run }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          IMAGE: ${{ inputs.image }}
+          RUN_TOKEN: ${{ github.token }}
+          INFRA_TOKEN: ${{ steps.infra-read.outputs.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess
+          INFRA = "OnePeek/onepeek-infra"
+          class Unknown(Exception):
+              pass
+          def run(what, *args, token=None):
+              env = dict(os.environ, **({"GH_TOKEN": token} if token is not None else {}))
+              done = subprocess.run(args, capture_output=True, env=env)
+              if done.returncode != 0:
+                  raise Unknown(what + " could not be read")
+              return done.stdout
+          def sha256(data):
+              return hashlib.sha256(data).hexdigest()
+          def backend():
+              paths = [".dockerignore", "Dockerfile", "pyproject.toml", "uv.lock", "app/__init__.py", "app/modules/__init__.py", "app/platform"]
+              fixed = run("the commit's files", "git", "ls-tree", "HEAD", "--", *paths).decode().splitlines()
+              missing = sorted(set(paths) - {line.split("\t", 1)[1] for line in fixed})
+              if missing:
+                  raise Unknown("the commit has no " + ", ".join(missing))
+              modules = run("the module catalogue", "git", "ls-tree", "-r", "HEAD", "--", "app/modules").decode().splitlines()
+              part = re.compile(r"app/modules/[^/]+/(__init__|module|migrations/mongo)\.py")
+              catalogue = [line for line in modules if part.fullmatch(line.split("\t", 1)[1])]
+              if not any(line.endswith("/module.py") for line in catalogue):
+                  raise Unknown("the module catalogue is empty")
+              return sha256("\n".join(sorted(fixed + catalogue)).encode())
+          def infra():
+              token = os.environ.get("INFRA_TOKEN", "")
+              if not token:
+                  raise Unknown("there is no App token for " + INFRA)
+              head = run("infra's release branch", "gh", "api", "repos/%s/commits/release" % INFRA, "--jq", ".sha", token=token).decode().strip()
+              if not re.fullmatch("[0-9a-f]{40}", head):
+                  raise Unknown("infra's release branch gave no commit")
+              this_run = json.loads(run("this run", "gh", "api", "repos/%s/actions/runs/%s/attempts/%s" % tuple(
+                  os.environ[k] for k in ("GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")), token=os.environ["RUN_TOKEN"]))
+              called = [w["sha"] for w in this_run["referenced_workflows"] if w["path"].startswith(INFRA + "/.github/workflows/db-bootstrap.yml@")]
+              if called != [head]:
+                  raise Unknown("this run was started with another db-bootstrap.yml than infra's release branch has now")
+              runs = json.loads(run("infra's release runs", "gh", "api",
+                                    "repos/%s/actions/workflows/release.yml/runs?branch=release&head_sha=%s&per_page=1" % (INFRA, head), token=token))
+              if [r["conclusion"] for r in runs["workflow_runs"]] != ["success"]:
+                  raise Unknown("infra's release of %s did not end green" % head[:12])
+              return head
+          def files():
+              keys = ["services.%s.yaml" % os.environ["ENVIRONMENT"], "taskdef/db-bootstrap.json", "run/db-bootstrap.json"]
+              return sha256("\n".join(sha256(run(k, "aws", "s3", "cp", "s3://%s-deploy/%s" % (os.environ["NAME"], k), "-")) for k in keys).encode())
+          def running(want):
+              """Why the running services do not say `want`, or '' when every one of them does."""
+              index = json.loads(run("taskdef/index.json", "aws", "s3", "cp", "s3://%s-deploy/taskdef/index.json" % os.environ["NAME"], "-"))
+              services = sorted(e["service"] for e in index.values() if e.get("image") == os.environ["IMAGE"] and e.get("kind") == "service")
+              if not services:
+                  return "no service runs this image"
+              for svc in services:
+                  td = run(svc, "aws", "ecs", "describe-services", "--cluster", os.environ["NAME"], "--services", svc,
+                           "--query", "services[0].taskDefinition", "--output", "text").decode().strip()
+                  if td in ("", "None"):
+                      return svc + " is not deployed yet"
+                  tags = json.loads(run(svc + "'s tags", "aws", "ecs", "describe-task-definition", "--task-definition", td, "--include", "TAGS",
+                                        "--output", "json")).get("tags") or []
+                  have = next((t["value"] for t in tags if t["key"] == "db-bootstrap-fingerprint"), "")
+                  if not have:
+                      return svc + " carries no fingerprint"
+                  if have != want:
+                      parts = have.split(".")
+                      changed = [n for n, a, b in zip(("backend code", "infra release", "published files"), parts, want.split(".")) if a != b]
+                      return "changed since %s was released: %s" % (svc, ", ".join(changed) if len(parts) == 3 and changed else "the fingerprint")
+              return ""
+          fingerprint = ""
+          try:
+              value = "%s.%s.%s" % (backend(), infra(), files())
+              fingerprint = value
+              why = running(value)
+          except Unknown as error:
+              why = str(error)
+          except Exception as error:  # an answer of another shape: the same as unreadable
+              why = "an answer could not be understood (%s)" % type(error).__name__
+          decision = "run" if why else "skip"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("decision=%s\nfingerprint=%s\n" % (decision, fingerprint))
+          text = "db-bootstrap runs: %s." % why if why else "db-bootstrap is skipped: nothing it reads changed since the last good release."
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(text + "\n")
+          PY
       # Build once, promote (T356 S7, plan Contract 4): the dev build pushed this tree's tested image as tree-<tree sha>.
       # Found and verified (signature against the release key, label info.onepeek.tree equal to this tree): the deploy job
       # promotes that digest, with no build, scan, SBOM or test here. Not found or not verified: the build job runs
@@ -600,8 +725,9 @@ jobs:
     # OnePeek/onepeek-infra/.github/workflows/db-bootstrap.yml@refs/heads/release (aws-stack §12).
     # Only in the attempt that took the release lock: a re-run of only some jobs skips it, and deploy is then skipped too.
     # The build job is skipped when prepare found the image, so this job (and every later one) calls a status function.
+    # Skipped when prepare says `skip`: every input it reads equals the last good release's (T411). Anything else runs it.
     needs: [prepare, build]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && inputs.migrate && !inputs.dry-run && needs.prepare.outputs.attempt == format('{0}', github.run_attempt) }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && inputs.migrate && !inputs.dry-run && needs.prepare.outputs.db-bootstrap != 'skip' && needs.prepare.outputs.attempt == format('{0}', github.run_attempt) }}
     permissions:
       contents: read
       id-token: write
@@ -622,7 +748,7 @@ jobs:
     # db-bootstrap by infra's db-bootstrap workflow, 4b, and db-rotate only by ci-apply). A failed step stops every step
     # after it, as a failed job stopped the jobs after it; the finish job rolls back once `previous` is recorded.
     needs: [prepare, build, build-extra, db-bootstrap]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (inputs.extra-images == '' || inputs.dry-run || needs.build-extra.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (inputs.extra-images == '' || inputs.dry-run || needs.build-extra.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success' || (needs.db-bootstrap.result == 'skipped' && needs.prepare.outputs.db-bootstrap == 'skip')) }}
     runs-on: onepeek-arm64-od
     timeout-minutes: 140   # above the sum of its step limits (135, with the promote 5 and the rollout phases 2; T356 S7): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
     permissions:
@@ -1060,6 +1186,7 @@ jobs:
           VERSION: "" # the version tag is added only on promotion to prod (playbook §5.2)
           ORDERS: ${{ steps.index.outputs.groups }}
           DAEMON_TAGS: ${{ steps.index.outputs.daemon-tags }}
+          DB_BOOTSTRAP_FINGERPRINT: ${{ needs.prepare.outputs.db-bootstrap-fingerprint }}
           ALLOW_DROP: ${{ inputs.allow-drop }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
@@ -1146,6 +1273,16 @@ jobs:
                   doc = json.load(open(path))
                   doc["tags"] = [t for t in doc.get("tags", []) if t["key"] not in tags] + [{"key": k, "value": v} for k, v in sorted(tags.items())]
                   json.dump(doc, open(path, "w"))'
+          # Every revision records the inputs db-bootstrap was last run with (T411): the next backend release skips it while
+          # they are the same. Empty (an input was not certain, or this image has no migrate): no tag, so that release runs it.
+          if [ -n "${DB_BOOTSTRAP_FINGERPRINT:-}" ]; then
+            python3 -c '
+          import glob, json, os
+          for path in glob.glob("td-*.json"):
+              doc = json.load(open(path))
+              doc["tags"] = doc.get("tags", []) + [{"key": "db-bootstrap-fingerprint", "value": os.environ["DB_BOOTSTRAP_FINGERPRINT"]}]
+              json.dump(doc, open(path, "w"))'
+          fi
           if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: rendered ${count} task definitions; signature verified."; exit 0; fi
           roll_end=$((SECONDS + 2400))   # every order together within 40 minutes (the step's limit is 45), each at most 25 (F661)
           while read -r group <&3; do
