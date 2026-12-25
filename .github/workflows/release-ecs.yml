@@ -5,7 +5,7 @@
 # a runner, so the steps are grouped by stage, not one job per step), in order:
 # prepare (the cross-repo release lock and the order check, playbook §5.4; the version; T356 S7: the tested image of
 # this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml; beside it
-# build-extra, the sandbox image, only when the caller names extra-images), db-bootstrap (backend only;
+# build-extra, the sandbox image, found by its content or built, only when the caller names extra-images), db-bootstrap (backend only;
 # a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, assets, the
 # rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
 # check; then, always, the deployment record and the unlock; one job since REL-FAST-2; after it, in the same job since
@@ -431,10 +431,16 @@ jobs:
 
   build-extra:
     # The extra images (T91: only `sandbox`, sandbox/parse at Dockerfile target lambda, one image for every sandbox
-    # function), beside the main image and never instead of it: no dev build makes a tree-<tree> sandbox image, so the
-    # release builds it at sha-<12 of the release commit>, scans, signs and records it here, in parallel with the main
-    # image's own path (found or built). Only when the caller names extra images and not in a dry run; deploy then needs
-    # its success (T382, decision 1547). A re-run of the commit reuses the pushed image. Same runner class as build.
+    # function), beside the main image and never instead of it, in parallel with the main image's own path (found or
+    # built). Only when the caller names extra images and not in a dry run; deploy then needs its success (T382, decision
+    # 1547). Same runner class as build.
+    # Found by content (T411): the key is a sha1 over the git tree of sandbox/ and the build flags. An image at
+    # tree-<key> that an earlier release built, signed and labelled with this key is scanned again (a critical finding
+    # still blocks) and then promoted by scripts/image_identity.py, which verifies it once more and records it. Not
+    # found, not verified, or the lookup failed: the release builds it at sha-<12 of the release commit> (a re-run of the
+    # commit reuses that one), scans, signs and records it, and only then adds the tag tree-<key> for the next release.
+    # The lookup and that tag are the only steps here that may fail without failing the job (FAIL_OPEN_STEPS in
+    # scripts/test_notify_release.py): the first costs a build, the second one more build next time.
     needs: prepare
     if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && !inputs.dry-run && inputs.extra-images != '' && needs.prepare.outputs.attempt == format('{0}', github.run_attempt) }}
     runs-on: ${{ inputs.runner == 'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64' }}
@@ -443,7 +449,10 @@ jobs:
       contents: read
       id-token: write
     outputs:
-      sandbox: ${{ steps.record.outputs.sandbox }} # the signed, recorded digest; empty when no sandbox image was asked for
+      sandbox: ${{ steps.promote.outputs.digest || steps.record.outputs.sandbox }} # the signed, recorded digest, found or built; empty when no sandbox image was asked for
+    env:
+      # What the build is given, and so part of the image's key: one place for both. The last word is the build context.
+      SANDBOX_BUILD: --platform linux/arm64 --provenance=false --target lambda sandbox/parse
     steps:
       - name: Only known extra images (each needs a Dockerfile location; delivery-pipelines §16)
         env:
@@ -462,16 +471,68 @@ jobs:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: ${{ github.event.repository.name }}-extra-${{ github.run_id }}
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v2.6.5
+      - name: OnePeek/.github at this workflow's commit (scripts/image_identity.py only)
+        id: gh-code
+        continue-on-error: true   # without it the lookup fails, so the image is built
+        timeout-minutes: 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OnePeek/.github
+          ref: ${{ job.workflow_sha }}
+          path: _gh
+          sparse-checkout: scripts/image_identity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: The sandbox image's key (a sha1 over the git tree of sandbox/ and the build flags)
+        id: key
         if: ${{ contains(inputs.extra-images, 'sandbox') }}
+        run: |
+          tree=$(git rev-parse HEAD:sandbox)
+          key=$(printf '%s\n%s\n' "${tree}" "${SANDBOX_BUILD}" | git hash-object --stdin)
+          [[ "${key}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::No key for the sandbox image (got '${key}')."; exit 1; }
+          echo "key=${key}" >> "$GITHUB_OUTPUT"
+      - name: The sandbox image of this content (tree-<key>, signed, labelled with the key), or the build below
+        id: lookup
+        if: ${{ contains(inputs.extra-images, 'sandbox') }}
+        continue-on-error: true   # an error or a hang here means a build, never a failed release
+        timeout-minutes: 2
+        env:
+          IMAGE: sandbox
+          KEY: ${{ steps.key.outputs.key }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          answer="${RUNNER_TEMP}/sandbox-image.txt"
+          if registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com" \
+            && aws ecr get-login-password | cosign login "${registry}" --username AWS --password-stdin >/dev/null \
+            && GITHUB_OUTPUT="" python3 -I _gh/scripts/image_identity.py lookup --name "${NAME}" --image "${IMAGE}" --key "${SIGNING_KEY}" \
+              --tree "${KEY}" --release-commit "${COMMIT}" > "${answer}"; then
+            if grep -qx 'found=true' "${answer}"; then
+              grep -E '^(digest|image-ref)=' "${answer}" >> "$GITHUB_OUTPUT"
+              echo "Extra image ${IMAGE}: found by its content, tree-${KEY} (built from $(sed -n 's/^commit=//p' "${answer}")); no build." >> "$GITHUB_STEP_SUMMARY"
+            else
+              reason=$(sed -n 's/^reason=//p' "${answer}")
+              echo "::notice::The sandbox image is built: ${reason}."
+              echo "Extra image ${IMAGE}: built, ${reason}." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "::warning::The lookup of the sandbox image tree-${KEY} failed (above): it is built instead."
+            echo "Extra image ${IMAGE}: built, the lookup failed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: ${{ contains(inputs.extra-images, 'sandbox') && steps.lookup.outputs.digest == '' }}
       - name: Build the sandbox image for ARM64 and push sha-<12>, or reuse this commit's
         id: push
-        if: ${{ contains(inputs.extra-images, 'sandbox') }}
+        if: ${{ contains(inputs.extra-images, 'sandbox') && steps.lookup.outputs.digest == '' }}
         timeout-minutes: 20
         env:
           IMAGE: sandbox
           VERSION: ${{ needs.prepare.outputs.version }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
+          KEY: ${{ steps.key.outputs.key }}
         run: |
           registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
           aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
@@ -487,12 +548,15 @@ jobs:
           else
             # The version is metadata only, as SemVer build metadata on the commit: <version>+sha-<12> (playbook §5.2).
             # ':buildcache' cannot be written twice in an immutable repository: read always, written best effort.
-            docker buildx build --platform linux/arm64 --provenance=false \
+            # shellcheck disable=SC2086  # SANDBOX_BUILD is a list of words
+            docker buildx build \
               --label "org.opencontainers.image.version=${VERSION}+${COMMIT}" --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --label "info.onepeek.tree=${KEY}" \
               --cache-from "type=registry,ref=${repo}:buildcache" \
               --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
-              --tag "${repo}:${COMMIT}" --metadata-file "${RUNNER_TEMP}/meta.json" --push --target lambda sandbox/parse
+              --tag "${repo}:${COMMIT}" --metadata-file "${RUNNER_TEMP}/meta.json" --push ${SANDBOX_BUILD}
             digest=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['containerimage.digest'])" "${RUNNER_TEMP}/meta.json")
+            echo "built=true" >> "$GITHUB_OUTPUT"
           fi
           [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for ${repo}:${COMMIT} (got '${digest}')."; exit 1; }
           { echo "digest=${digest}"; echo "ref=${repo}@${digest}"; } >> "$GITHUB_OUTPUT"
@@ -505,7 +569,7 @@ jobs:
         timeout-minutes: 15
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ steps.push.outputs.ref }}
+          image-ref: ${{ steps.lookup.outputs.image-ref || steps.push.outputs.ref }}
           severity: CRITICAL
           exit-code: "1"
           ignore-unfixed: false
@@ -514,15 +578,28 @@ jobs:
         env:
           TRIVY_PLATFORM: linux/arm64
           # No registry password: Trivy reads the AWS credentials configure-aws-credentials exported (ecr:GetAuthorizationToken).
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        with:
-          cosign-release: v2.6.5
+      - name: Promote the found image (signature and key verified again, then its release record)
+        id: promote
+        if: ${{ contains(inputs.extra-images, 'sandbox') && steps.lookup.outputs.digest != '' }}
+        timeout-minutes: 2
+        env:
+          IMAGE: sandbox
+          KEY: ${{ steps.key.outputs.key }}
+          DIGEST: ${{ steps.lookup.outputs.digest }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+        run: |
+          # After the scan, so a blocked image is never recorded. A refusal stops the release: nothing is deployed.
+          python3 -I _gh/scripts/image_identity.py promote --name "${NAME}" --image "${IMAGE}" --key "${SIGNING_KEY}" \
+            --tree "${KEY}" --digest "${DIGEST}" --environment "${ENVIRONMENT}"
+          echo "Extra image ${IMAGE}@${DIGEST}: scanned, verified and recorded." >> "$GITHUB_STEP_SUMMARY"
       - name: Cache the verified syft archive (the checksum is checked again on every use)
+        if: ${{ contains(inputs.extra-images, 'sandbox') && steps.lookup.outputs.digest == '' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/release-tools/syft
           key: syft-${{ env.SYFT_VERSION }}-${{ runner.arch }}-${{ env.SYFT_SHA256_A }}-${{ env.SYFT_SHA256_B }}
       - name: Install syft (pinned, checksum verified)
+        if: ${{ contains(inputs.extra-images, 'sandbox') && steps.lookup.outputs.digest == '' }}
         env:
           VERSION: ${{ env.SYFT_VERSION }}
           SHA256_A: ${{ env.SYFT_SHA256_A }}
@@ -558,7 +635,7 @@ jobs:
           tar -xzf "${archive}" syft
       - name: Syft SPDX SBOM, sign, attest, verify the signature, then record the digest (no public transparency log; OCI 1.1 referrers)
         id: record
-        if: ${{ contains(inputs.extra-images, 'sandbox') }}
+        if: ${{ contains(inputs.extra-images, 'sandbox') && steps.lookup.outputs.digest == '' }}
         timeout-minutes: 15
         env:
           IMAGE: sandbox
@@ -585,7 +662,27 @@ jobs:
           aws ssm put-parameter --name "/onepeek/${ENVIRONMENT}/release/${IMAGE}/commit" --type String --overwrite --value "${COMMIT}" >/dev/null
           echo "${IMAGE}=${DIGEST}" >> "$GITHUB_OUTPUT"
           echo "Extra image ${IMAGE}@${DIGEST} (${COMMIT}): scanned, signed and recorded." >> "$GITHUB_STEP_SUMMARY"
-      - if: ${{ contains(inputs.extra-images, 'sandbox') }}
+      - name: Tag the image this run built tree-<key>, for the next release to find (it can only warn)
+        id: tree-tag
+        # Only an image built here with this key's label, and only once it is scanned, signed and recorded: tags are
+        # immutable in ECR, so a wrong image at tree-<key> would stay there.
+        if: ${{ contains(inputs.extra-images, 'sandbox') && steps.push.outputs.built == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          IMAGE: sandbox
+          KEY: ${{ steps.key.outputs.key }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          read_image() { aws ecr batch-get-image --repository-name "${NAME}/${IMAGE}" --image-ids "imageDigest=${DIGEST}" --query "images[0].$1" --output text; }
+          if manifest=$(read_image imageManifest) && media=$(read_image imageManifestMediaType) \
+            && aws ecr put-image --repository-name "${NAME}/${IMAGE}" --image-tag "tree-${KEY}" --image-manifest "${manifest}" \
+              --image-manifest-media-type "${media}" --image-digest "${DIGEST}" >/dev/null; then
+            echo "Tagged ${IMAGE}@${DIGEST} tree-${KEY}."
+          else
+            echo "::warning::${IMAGE}@${DIGEST} was not tagged tree-${KEY}: the next release builds it again. This release is not affected."
+          fi
+      - if: ${{ contains(inputs.extra-images, 'sandbox') && steps.lookup.outputs.digest == '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-sandbox

@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -130,12 +131,14 @@ STABLE_FN = re.search(r"# --- stable-wait begin[^\n]*\n.*?# --- stable-wait end 
 
 IN_ECR = f"echo {DIGEST}"
 NOT_IN_ECR = 'echo "An error occurred (ImageNotFoundException)" >&2; exit 254'
+SANDBOX_KEY = "5" * 40
+DEV_COMMIT = "sha-" + "1" * 12
 BUILT = '{"containerimage.digest": "sha256:' + "b" * 64 + '"}'
 
 
 class BuildExtra(unittest.TestCase):
     """T91 and T382 (decision 1547): the extra image `sandbox` is built, scanned, signed and recorded by the release
-    itself, beside the main image (found or built), because no dev build makes a tree-<tree> sandbox image."""
+    itself, beside the main image (found or built), unless an earlier release did so for the same content (FoundExtra)."""
     job = RELEASE["jobs"]["build-extra"]
     known = step("build-extra", "Only known extra images")
     push = step("build-extra", "Build the sandbox image")
@@ -144,7 +147,8 @@ class BuildExtra(unittest.TestCase):
 
     def build(self, ecr: str):
         # The metadata file sits in RUNNER_TEMP; the docker stand-in writes it, as buildx does.
-        return run_step(self.push.replace("${RUNNER_TEMP}", "."), aws_stub(ecr), {"IMAGE": "sandbox"}, files={"meta.json": BUILT})
+        return run_step(self.push.replace("${RUNNER_TEMP}", "."), aws_stub(ecr),
+                        {"IMAGE": "sandbox", "KEY": SANDBOX_KEY, "SANDBOX_BUILD": self.job["env"]["SANDBOX_BUILD"]}, files={"meta.json": BUILT})
 
     def sign(self, recorded: str = "none", cosign: str = ""):
         aws = f"""case "$*" in
@@ -176,13 +180,17 @@ esac"""
         self.assertTrue(builds[0].endswith(" --target lambda sandbox/parse"), builds[0])
         self.assertEqual(re.findall(r"--tag (\S+)", builds[0]), [f"111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/sandbox:{COMMIT}"])
         self.assertIn(f"org.opencontainers.image.version=1.2.3+{COMMIT}", builds[0])
+        self.assertIn(f"--label info.onepeek.tree={SANDBOX_KEY} ", builds[0])
+        self.assertIn(" --platform linux/arm64 --provenance=false ", builds[0])
         self.assertIn("digest=sha256:" + "b" * 64, output)
+        self.assertIn("built=true", output)
 
     def test_this_commits_image_is_reused_without_a_build(self):
         out, calls, output = self.build(IN_ECR)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertNotIn("docker buildx", calls)
         self.assertIn(f"digest={DIGEST}", output)
+        self.assertNotIn("built=", output)   # so it is not tagged tree-<key>: this run did not label it
 
     def test_any_other_ecr_answer_stops(self):
         out, calls, output = self.build('echo "AccessDeniedException" >&2; exit 254')
@@ -217,10 +225,10 @@ esac"""
         self.assertLess(at("Build the sandbox image"), at("Trivy"))
         self.assertLess(at("Trivy"), at("Syft SPDX SBOM"))
         trivy = self.job["steps"][at("Trivy")]
-        self.assertEqual((trivy["with"]["severity"], trivy["with"]["exit-code"], trivy["with"]["image-ref"]), ("CRITICAL", "1", "${{ steps.push.outputs.ref }}"))
+        self.assertEqual((trivy["with"]["severity"], trivy["with"]["exit-code"], trivy["with"]["image-ref"]), ("CRITICAL", "1", "${{ steps.lookup.outputs.image-ref || steps.push.outputs.ref }}"))
 
     def test_its_digest_reaches_deploy_and_the_deployment_record(self):
-        self.assertEqual(self.job["outputs"], {"sandbox": "${{ steps.record.outputs.sandbox }}"})
+        self.assertEqual(self.job["outputs"], {"sandbox": "${{ steps.promote.outputs.digest || steps.record.outputs.sandbox }}"})
         record = step_of("finish", "Deployment record")["env"]["DIGESTS"]
         self.assertEqual(RELEASE["jobs"]["deploy"]["env"]["DIGESTS"], record)
         self.assertIn("sandbox@${{ fromJSON(env.DIGESTS).sandbox }}", step_of("deploy", "Lambda sandbox")["env"]["SANDBOX_REF"])
@@ -229,6 +237,126 @@ esac"""
         for sandbox in ("", DIGEST):
             got = json.loads(main.format("backend", "sha256:m", tail.format(sandbox) if sandbox else ""))
             self.assertEqual(got, {"backend": "sha256:m", **({"sandbox": sandbox} if sandbox else {})})
+
+
+class FoundExtra(unittest.TestCase):
+    """T411: the sandbox image is found by its content (tree-<key>) and only scanned and promoted; anything else builds it.
+    The steps run the real scripts/image_identity.py against a stand-in aws and cosign."""
+    job = RELEASE["jobs"]["build-extra"]
+    KEY_STEP, LOOKUP, PROMOTE, TAG = "The sandbox image's key", "The sandbox image of this content", "Promote the found image", "Tag the image this run built"
+    REF = f"111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/sandbox@{DIGEST}"
+    DENIED = 'echo "An error occurred (AccessDeniedException)" >&2; exit 254'
+
+    def identity(self, name: str, tree_tag: str = IN_ECR, release_tag: str = IN_ECR, label: str = SANDBOX_KEY, cosign: str = "", **env):
+        config = json.dumps({"config": {"Labels": {"info.onepeek.tree": label, "org.opencontainers.image.revision": "1" * 40}}})
+        media = "application/vnd.oci.image.manifest.v1+json"
+        manifest = json.dumps({"mediaType": media, "config": {"digest": "sha256:" + "c" * 64}})
+        with tempfile.TemporaryDirectory() as d:
+            for file, text in (("config", config), ("image", json.dumps({"images": [{"imageManifest": manifest, "imageManifestMediaType": media}]}))):
+                Path(d, file).write_text(text)
+            aws = f"""case "$*" in
+*sts*) echo 111111111111;;
+*"ecr get-login-password"*) echo pw;;
+*"ecr describe-images"*imageTag=tree-*) {tree_tag};;
+*"ecr describe-images"*imageTag=sha-*) {release_tag};;
+*"ecr batch-get-image"*) cat {d}/image;;
+*"ecr get-download-url-for-layer"*) echo file://{d}/config;;
+esac"""
+            env = {"IMAGE": "sandbox", "KEY": SANDBOX_KEY, "SIGNING_KEY": "awskms:///alias/k", "DIGEST": DIGEST, "RUNNER_TEMP": ".", **env}
+            return run_step(step("build-extra", name), aws, env, extra_stubs={"cosign": cosign}, with_summary=True)
+
+    def runs(self, found: bool, built: bool = True) -> list[str]:
+        """The names of the steps whose `if` holds, with the lookup's and the push's outputs as given."""
+        outputs = {"lookup.digest": DIGEST if found else "", "push.built": "true" if built and not found else ""}
+        names = []
+        for s in self.job["steps"]:
+            e = re.sub(r"steps\.([\w-]+)\.outputs\.([\w-]+)", lambda m: repr(outputs[f"{m[1]}.{m[2]}"]), str(s.get("if", "true"))[3:-2] if "if" in s else "True")
+            e = e.replace("contains(inputs.extra-images, 'sandbox')", "True").replace("&&", " and ")
+            if eval(e, {"__builtins__": {}}):  # noqa: S307  (the workflow's own expressions, in a test)
+                names.append(s.get("name") or s["uses"].split("@")[0])
+        return names
+
+    def test_the_key_follows_the_content_and_the_build_flags(self):
+        def key(tree: str = "a" * 40, build: str = self.job["env"]["SANDBOX_BUILD"], git: str = "") -> tuple[int, str]:
+            real = shutil.which("git")
+            stub = f'if [ "$1" = rev-parse ]; then {git or "echo " + tree}; else exec {real} "$@"; fi'
+            out, calls, output = run_step(step("build-extra", self.KEY_STEP), "", {"SANDBOX_BUILD": build}, extra_stubs={"git": stub})
+            self.assertIn("git rev-parse HEAD:sandbox", calls)
+            return out.returncode, output
+        code, first = key()
+        self.assertEqual(code, 0)
+        self.assertRegex(first, r"\Akey=[0-9a-f]{40}\n\Z")
+        self.assertEqual(key()[1], first)
+        self.assertNotEqual(key(tree="b" * 40)[1], first)
+        self.assertNotEqual(key(build="--platform linux/amd64 sandbox/parse")[1], first)
+        code, output = key(git="exit 128")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(output, "")
+
+    def test_the_build_flags_have_one_place(self):
+        self.assertEqual(self.job["env"], {"SANDBOX_BUILD": "--platform linux/arm64 --provenance=false --target lambda sandbox/parse"})
+        self.assertNotIn("--target", step("build-extra", "Build the sandbox image"))
+
+    def test_a_found_image_is_scanned_and_promoted_with_no_build(self):
+        out, _, output, summary, _ = self.identity(self.LOOKUP)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(sorted(output.split()), [f"digest={DIGEST}", f"image-ref={self.REF}"])
+        self.assertIn("no build", summary)
+        out, calls, output, _, _ = self.identity(self.PROMOTE)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"digest={DIGEST}\n", output)   # the job's output `sandbox`, a digest as on the built path
+        self.assertLess(calls.index("cosign verify"), calls.index("put-parameter"))
+        for what, value in (("digest", DIGEST), ("commit", DEV_COMMIT)):
+            self.assertIn(f"--name /onepeek/preprod/release/sandbox/{what} --type String --overwrite --value {value}", calls)
+        steps = self.runs(found=True)
+        at = lambda start: next(i for i, n in enumerate(steps) if n.startswith(start))  # noqa: E731
+        order = [at("sigstore/cosign-installer"), at("OnePeek/.github at"), at(self.KEY_STEP), at(self.LOOKUP), at("Trivy"), at(self.PROMOTE)]
+        self.assertEqual(order, sorted(order))
+        for gone in ("docker/setup-buildx", "Build the sandbox image", "Cache the verified syft", "Install syft", "Syft SPDX", "Tag the image", "actions/upload-artifact"):
+            self.assertFalse([n for n in steps if n.startswith(gone)], gone)
+
+    def test_not_found_builds_and_tags_last(self):
+        for case, text in (({"tree_tag": NOT_IN_ECR}, "no image tree-"), ({"label": "9" * 40}, "label is"), ({"cosign": "[ $1 != verify ]"}, "does not verify")):
+            out, _, output, summary, _ = self.identity(self.LOOKUP, **case)
+            self.assertEqual((out.returncode, output), (0, ""), (case, out.stderr))
+            self.assertIn(text, summary)
+        steps = self.runs(found=False)
+        self.assertNotIn(self.PROMOTE, " ".join(steps))
+        at = lambda start: next(i for i, n in enumerate(steps) if n.startswith(start))  # noqa: E731
+        order = [at("docker/setup-buildx"), at("Build the sandbox image"), at("Trivy"), at("Install syft"), at("Syft SPDX"), at("Tag the image")]
+        self.assertEqual(order, sorted(order))
+        self.assertFalse([n for n in self.runs(found=False, built=False) if n.startswith("Tag the image")])
+
+    def test_a_lookup_error_builds_and_never_fails_the_release(self):
+        for case in ({"tree_tag": self.DENIED}, {"cosign": "[ $1 != login ]"}):
+            out, _, output, summary, _ = self.identity(self.LOOKUP, **case)
+            self.assertEqual((out.returncode, output), (0, ""), (case, out.stderr))
+            self.assertIn("::warning::", out.stdout)
+            self.assertIn("the lookup failed", summary)
+        for name in (self.LOOKUP, "OnePeek/.github at this workflow's commit"):   # a hang, or no code to look up with
+            self.assertIs(step_of("build-extra", name)["continue-on-error"], True)
+
+    def test_a_promote_that_refuses_stops_the_release_with_nothing_recorded(self):
+        for case in ({"cosign": "[ $1 != verify ]"}, {"label": "9" * 40}, {"release_tag": "echo sha256:" + "d" * 64}, {"release_tag": self.DENIED}):
+            out, calls, output, _, _ = self.identity(self.PROMOTE, **case)
+            self.assertNotEqual(out.returncode, 0, case)
+            self.assertNotIn("put-parameter", calls)
+            self.assertNotIn("digest=", output)
+        self.assertNotIn("continue-on-error", step_of("build-extra", self.PROMOTE))   # so deploy does not start (JobGraph)
+
+    def test_the_late_tag_is_put_on_the_built_image_and_only_warns(self):
+        tag = lambda aws: run_step(step("build-extra", self.TAG), aws, {"IMAGE": "sandbox", "KEY": SANDBOX_KEY, "DIGEST": DIGEST})  # noqa: E731
+        read = 'case "$*" in *imageManifestMediaType*) echo media;; *batch-get-image*) echo "{ the manifest }";; *put-image*) %s;; esac'
+        out, calls, _ = tag(read % "true")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("::warning::", out.stdout)
+        self.assertIn(f"put-image --repository-name onepeek-preprod/sandbox --image-tag tree-{SANDBOX_KEY} --image-manifest {{ the manifest }} "
+                      f"--image-manifest-media-type media --image-digest {DIGEST}", calls)
+        for aws in (read % "exit 254", "exit 254"):
+            out, _, _ = tag(aws)
+            self.assertEqual(out.returncode, 0)
+            self.assertIn("::warning::", out.stdout)
+        self.assertIs(step_of("build-extra", self.TAG)["continue-on-error"], True)
 
 
 TAG_TEXT = (WORKFLOWS / "release-tag.yml").read_text(encoding="utf-8")
@@ -1714,7 +1842,6 @@ class CosignRegistryLogin(unittest.TestCase):
 
 
 TREE = "7" * 40
-DEV_COMMIT = "sha-" + "1" * 12
 GIT = f'echo {TREE}'
 
 
