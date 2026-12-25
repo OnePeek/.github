@@ -29,6 +29,7 @@
 #       reused: ${{ needs.reuse.outputs.reused }}   # optional (T356): reuse-green.yml's answer
 #       reuse_skippable: tests e2e   # optional (T356): jobs that may pass as skipped only when reused is 'true'
 #       tested_tree: "1"             # optional (T356): gate set version; record this run's tree (artifact tested-tree)
+#       budgets: .github/stage-budgets.yaml   # optional (T411): the growth guard, see below
 #       reproduce: |                 # optional: <job>: <command>, shown for a job that did not pass
 #         tests: uv run pytest
 # Reuse (T356, reuse-green.yml): a gate job the caller skips because reuse-green answered reused=true passes as
@@ -37,6 +38,10 @@
 # [A-Za-z0-9._-]) makes a passing summary upload artifact `tested-tree` (30 days): one line `<tree sha of the
 # checked-out commit, the merge ref on a pull request> <caller workflow file> <version>`, read by reuse-green.yml.
 #   A job may set output `flaky` (tests that passed on their one retry): shown as FLAKY, never blocking (rule 6).
+# Growth guard (T411): `budgets` names a file, in the caller's root or .github/ folder (all this job checks out), with
+# one line `<job or step>: <n>m` per stage; a stage of this run over its budget gives a ::warning:: and a row in the run
+# summary. It never blocks. It reads the run's jobs, so the caller's job adds `permissions: {actions: read, contents: read}`;
+# without that it prints "not checked". Format: scripts/stage_budget.py.
 name: ready
 
 on:
@@ -82,10 +87,14 @@ on:
         description: "Gate set version (T356). Set: a passing summary uploads artifact tested-tree, `<tree> <workflow file> <version>`, for reuse-green.yml."
         type: string
         default: ""
+      budgets:
+        description: "Optional (T411): the path, in the caller's root or .github/ folder, of its stage budgets (one line `<job or step>: <n>m` each). A stage over its budget is a warning and a summary row, never a failure (scripts/stage_budget.py). The caller's job needs actions: read; without it the guard prints not checked."
+        type: string
+        default: ""
 
-permissions:
-  contents: read
-
+# No `permissions:` here on purpose (T411): the job runs with what the caller's job grants. Asking for actions: read
+# would stop every caller that does not grant it from starting; asking for contents: read alone would drop it from the
+# callers that do. Only the growth guard's step is given the token.
 jobs:
   ready:
     # skip_draft: a draft pull request runs nothing here (the row reads skipped: red to the merge tool, F421).
@@ -179,6 +188,15 @@ jobs:
           retention-days: 30
           overwrite: true
           if-no-files-found: error
+
+      - name: Growth guard. Stages over their time budget (a warning, never a failure)
+        if: ${{ !cancelled() && inputs.budgets != '' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          BUDGETS: ${{ inputs.budgets }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I _shared/scripts/stage_budget.py
 
       - name: Job usage (CPU, memory, disk and instance type, as a notice; S0 runner sizes)
         # Measurement only: scripts/job_usage.py verbatim (scripts/test_job_usage.py), never fails or slows the job.

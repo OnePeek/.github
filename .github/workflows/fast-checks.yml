@@ -1,8 +1,8 @@
 # Shared: the tiny checks of a repo as steps of ONE job, `fast` (decision 180; onepeek-docs
 # architecture/lld/infra/delivery-pipelines.md §9.1 "Tiny jobs merged"; orchestrator rulings R-S2i-1, R-S2i-2 and
 # R-S2i-5, provisional, 2026-11-10). Each check that runs under a minute was its own job and booted its own machine;
-# here each is one step, with the same body as its own workflow (pins.yml, secret-scan.yml, contract.yml and
-# no-prerelease-deps.yml run the same composite actions under actions/, which stay until every caller has moved).
+# here each is one step, with the same body as its own workflow (pins.yml and secret-scan.yml
+# run the same composite actions under actions/; contract and no-prerelease-deps run only here since T411).
 # A caller turns on the checks it needs with the boolean inputs. Every requested check runs even when an earlier one
 # failed (`if: always()`, rulings R-S2i-1 and R-S2i-6), the last check step writes each check's result to
 # the job summary and the log, and the job fails when any check failed, so one failure never hides another.
@@ -28,11 +28,11 @@ on:
         type: boolean
         default: false
       contract:
-        description: Run the contract between repos (contract.yml's body, actions/contract); needs role and base_ref.
+        description: Run the contract between repos (actions/contract); needs role and base_ref.
         type: boolean
         default: false
       no-prerelease-deps:
-        description: Refuse pull-request previews of @onepeek/* packages (no-prerelease-deps.yml's body).
+        description: Refuse pull-request previews of @onepeek/* packages (actions/no-prerelease-deps).
         type: boolean
         default: false
       docs:

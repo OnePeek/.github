@@ -205,40 +205,6 @@ class Tokens(unittest.TestCase):
             t.resolve("a", t.HOLE + "/../b")
 
 
-WORKFLOW = Path(__file__).parent.parent / ".github/workflows/terraform-checks.yml"
-
-
-class Workflow(unittest.TestCase):
-    """T210: three test jobs beside `checks`, identical but for SHARD, running this script from the caller's pin."""
-
-    def jobs(self):
-        import yaml
-        return yaml.safe_load(WORKFLOW.read_text())["jobs"]
-
-    def test_three_test_jobs_identical_but_for_the_shard(self):
-        jobs = self.jobs()
-        self.assertEqual(sorted(jobs), ["checks", "tests-1", "tests-2", "tests-3"])
-        for k in (1, 2, 3):
-            self.assertEqual(jobs[f"tests-{k}"]["env"], {"SHARD": f"{k}/3"})
-        strip = lambda j: {**j, "env": None}  # noqa: E731
-        self.assertEqual(strip(jobs["tests-1"]), strip(jobs["tests-2"]))
-        self.assertEqual(strip(jobs["tests-1"]), strip(jobs["tests-3"]))
-        self.assertNotIn("strategy", jobs["tests-1"])  # local CI skips a step whose env holds a matrix value
-        self.assertNotIn("matrix.", WORKFLOW.read_text())
-
-    def test_the_tests_run_only_in_the_test_jobs_from_the_pinned_script(self):
-        jobs = self.jobs()
-        self.assertNotIn("terraform -chdir=\"${d}\" test", str(jobs["checks"]))
-        run = next(s["run"] for s in jobs["tests-1"]["steps"] if "tf_test_selection.py" in str(s.get("run")))
-        self.assertIn("python3 -I _shared/scripts/tf_test_selection.py", run)
-        for arg in ('--caller-workflow "${CALLER}"', '--shard "${SHARD}"', '--times "${TIMES}"'):
-            self.assertIn(arg, run)
-        self.assertIn('-filter=${f}', run)
-        self.assertIn('${filters[@]+"${filters[@]}"}', run)  # bash 3.2: an empty array is unbound under set -u
-        step = next(s for s in jobs["tests-1"]["steps"] if "tf_test_selection.py" in str(s.get("run")))
-        self.assertEqual(step["env"]["CALLER"], "${{ github.workflow_ref }}")
-
-
 def files_of(root: Path, suite: str, files: list[str]) -> list[str]:
     return [f"{suite}/{f}" for f in (files or t.test_files(root, suite))]
 

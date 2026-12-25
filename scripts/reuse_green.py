@@ -36,8 +36,12 @@ Rules (fail closed: anything not proven gives reused=false, and the caller runs 
    run, so the caller can join it instead of re-running what made it (backend unit coverage data at the merge to dev).
    One missing or expired: false (the caller re-runs that tier). The caller downloads them with
    actions/download-artifact `run-id: <output source_run_id>` and `github-token` (actions: read).
-A read that fails (gh error, missing or expired artifact, a malformed record) gives false with the reason. Bad inputs
-(the caller's mistake) fail the job (exit 1). It writes outputs `reused`, `source_run` (the run's URL, or empty) and
+SOURCE_GREEN (T411): `source_green=true` only when rules 1, 2, 3 and 5 pass and rule 4 fails with a tree that was read:
+the source commit was green, but on another tree (dev moved under the pull request), so the caller may run a short check
+of the merged tree instead of its full gates. A tree that cannot be read (no record, another gate set version) is not
+another tree: false. Never true together with `reused`.
+A read that fails (gh error, missing or expired artifact, a malformed record) gives false for both with the reason. Bad inputs
+(the caller's mistake) fail the job (exit 1). It writes outputs `reused`, `source_green`, `source_run` (the run's URL, or empty) and
 `source_run_id` (its id when reused, else empty) and one summary line either way. Standard library only; the `gh` CLI does the API calls (GH_TOKEN: actions: read,
 contents: read, pull-requests: read).
 """
@@ -235,54 +239,57 @@ def commit_tree(inp: dict, commit: str) -> tuple[str, str]:
     return (tree, "") if SHA.fullmatch(str(tree)) else ("", "cannot read the source commit's tree")
 
 
-def decide(inp: dict) -> tuple[bool, str, str]:
-    """(reused, source run URL, reason)."""
+def decide(inp: dict) -> tuple[bool, bool, str, str]:
+    """(reused, source_green, source run URL, reason); never both true."""
     commit, why = source_commit(inp)
     if not commit:
-        return False, "", why
+        return False, False, "", why
     run = source_run(inp, commit)
     if run is None:
-        return False, "", f"no completed {inp['event']} run of {inp['workflow']} at {commit[:12]}"
+        return False, False, "", f"no completed {inp['event']} run of {inp['workflow']} at {commit[:12]}"
     url = str(run.get("html_url", ""))
     if run.get("conclusion") != "success":
-        return False, url, f"the source run concluded {str(run.get('conclusion'))[:20]}"
+        return False, False, url, f"the source run concluded {str(run.get('conclusion'))[:20]}"
     why = gates_passed(inp, run)
     if why:
-        return False, url, why
+        return False, False, url, why
     tree, why = recorded_tree(inp, run) if inp["event"] == "pull_request" else commit_tree(inp, commit)
     if not tree:
-        return False, url, why
+        return False, False, url, why
+    missing = artifacts_live(inp, run)
     if tree != inp["tree"]:
-        return False, url, f"a different tree ({tree[:12]} tested, {inp['tree'][:12]} here)"
-    why = artifacts_live(inp, run)
-    if why:
-        return False, url, why
+        why = f"a different tree ({tree[:12]} tested, {inp['tree'][:12]} here)"
+        return False, not missing, url, f"{why}; {missing or 'the source was green on its own tree'}"
+    if missing:
+        return False, False, url, missing
     if inp["artifacts"]:
-        return True, url, f"same tree {tree[:12]}, gates {', '.join(inp['gates'])} green, artifacts {', '.join(inp['artifacts'])} passed on"
-    return True, url, f"same tree {tree[:12]}, gates {', '.join(inp['gates'])} green"
+        return True, False, url, f"same tree {tree[:12]}, gates {', '.join(inp['gates'])} green, artifacts {', '.join(inp['artifacts'])} passed on"
+    return True, False, url, f"same tree {tree[:12]}, gates {', '.join(inp['gates'])} green"
 
 
-def run(env: dict) -> tuple[int, bool, str, str]:
-    """(exit code, reused, source run URL, summary line)."""
+def run(env: dict) -> tuple[int, bool, bool, str, str]:
+    """(exit code, reused, source_green, source run URL, summary line)."""
     try:
         inp = parse_inputs(env)
     except BadInput as e:
-        return 1, False, "", f"reuse-green: bad input: {e}"
+        return 1, False, False, "", f"reuse-green: bad input: {e}"
     try:
-        reused, url, why = decide(inp)
+        reused, green, url, why = decide(inp)
     except GhError as e:
-        reused, url, why = False, "", f"a read failed ({e})"
+        reused, green, url, why = False, False, "", f"a read failed ({e})"
     if reused:
-        return 0, True, url, f"reuse-green: reused {url}: {why}."
-    return 0, False, url, f"reuse-green: not reused, running the full gates: {why}{f' ({url})' if url else ''}."
+        return 0, True, False, url, f"reuse-green: reused {url}: {why}."
+    if green:
+        return 0, False, True, url, f"reuse-green: not reused, but source_green ({url}): {why}."
+    return 0, False, False, url, f"reuse-green: not reused, running the full gates: {why}{f' ({url})' if url else ''}."
 
 
 def main() -> int:
-    code, reused, url, line = run(dict(os.environ))
+    code, reused, green, url, line = run(dict(os.environ))
     print(line if code == 0 else f"::error::{line}")
     m = re.search(r"/actions/runs/([0-9]{1,20})$", url)
     run_id = m.group(1) if reused and m else ""
-    outputs = f"reused={'true' if reused else 'false'}\nsource_run={url}\nsource_run_id={run_id}\n"
+    outputs = f"reused={'true' if reused else 'false'}\nsource_green={'true' if green else 'false'}\nsource_run={url}\nsource_run_id={run_id}\n"
     for name, text in (("GITHUB_OUTPUT", outputs),
                        ("GITHUB_STEP_SUMMARY", line + "\n")):
         target = os.environ.get(name, "")

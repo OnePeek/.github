@@ -30,7 +30,7 @@ FAIL_OPEN_STEPS = {("release-ecs.yml", "finish"): {"results", "notify-sha", "not
 def ecs_notify_steps() -> list:
     """release-ecs.yml's notice: the last three steps of its finish job."""
     return load("release-ecs.yml")["jobs"]["finish"]["steps"][-3:]
-RELEASE_WORKFLOWS = ("release-ecs.yml", "release-notify.yml", "release-lock.yml", "operate.yml", "deploy-ecs.yml")
+RELEASE_WORKFLOWS = ("release-ecs.yml", "release-notify.yml", "release-lock.yml", "operate.yml")
 NOW = 1_800_000_000
 
 # A stand-in curl: records its argv and standard input, then behaves as CURL_MODE says.
@@ -352,10 +352,33 @@ class TagJob(unittest.TestCase):
         self.assertNotIn("version tag", text)
 
 
+class OverBudget(unittest.TestCase):
+    """T411: the growth guard's line in the notice; it never changes the result."""
+
+    ENV = {"GITHUB_REPOSITORY": "OnePeek/onepeek-infra", "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "7", "ENVIRONMENT": "preprod",
+           "RESULTS": '["success"]', "STARTED": str(NOW - 60)}
+
+    def test_one_line_when_set_and_none_when_not(self):
+        text = nr.build_message({**self.ENV, "BUDGET_LINE": "apply <x> 20m 00s (budget 10m 00s)"}, [], NOW)
+        self.assertIn("\nover budget: apply &lt;x&gt; 20m 00s (budget 10m 00s)\n", text)
+        self.assertIn(": SUCCESS\n", text)
+        for env in (self.ENV, {**self.ENV, "BUDGET_LINE": ""}):
+            self.assertNotIn("over budget", nr.build_message(env, [], NOW))
+
+
 class Workflows(unittest.TestCase):
     def test_both_notices_run_the_same_steps_but_their_env_ids_and_ifs(self):
         own = load("release-notify.yml")["jobs"]["notify"]["steps"]
         ecs = ecs_notify_steps()
+        # T411: release-notify.yml also reads the growth guard at the same commit and runs it before the notice.
+        guard = [st for st in own if str(st.get("id", "")).startswith("budget")]
+        self.assertEqual([st["id"] for st in guard], ["budget-file", "budget"])
+        self.assertEqual(own[2:4], guard)
+        own = [st for st in own if st not in guard]
+        self.assertEqual(own[1]["with"]["sparse-checkout"].split(), ["scripts/notify_release.py", "scripts/stage_budget.py"])
+        self.assertEqual((ecs[1]["name"], own[1]["name"]), ("OnePeek/.github at that commit (scripts/notify_release.py only)",
+                                                            "OnePeek/.github at that commit (the notifier and the growth guard only)"))
+        own[1] = {**own[1], "name": ecs[1]["name"], "with": {**own[1]["with"], "sparse-checkout": ecs[1]["with"]["sparse-checkout"]}}
         strip = lambda steps: [{k: v for k, v in st.items() if k not in ("env", "id", "if") or (k == "env" and i < len(steps) - 1)}
                                for i, st in enumerate(steps)]
         self.assertEqual(strip(ecs), strip(own))

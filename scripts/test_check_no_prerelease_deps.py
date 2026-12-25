@@ -82,8 +82,8 @@ class T(unittest.TestCase):
         self.assertEqual(run({"node_modules/x/package.json": {"dependencies": {"@onepeek/ui": "0.0.0-pr1.x"}}}), 0)
 
     def test_the_workflow_runs_this_script_through_the_shared_action_at_its_own_commit(self):
-        # Decision 180 (ruling R-S2i-1): the body is actions/no-prerelease-deps, which no-prerelease-deps.yml and
-        # fast-checks.yml both run from the OnePeek/.github checkout at the caller's pin; no inlined copy is left.
+        # Decision 180 (ruling R-S2i-1): the body is actions/no-prerelease-deps, which fast-checks.yml runs from the
+        # OnePeek/.github checkout at the caller's pin; no inlined copy is left.
         root = Path(__file__).parent.parent
         action = yaml.safe_load((root / "actions/no-prerelease-deps/action.yml").read_text())
         (only,) = action["runs"]["steps"]
@@ -91,10 +91,9 @@ class T(unittest.TestCase):
         self.assertEqual(only["run"], 'python3 -I "${GITHUB_ACTION_PATH}/../../scripts/check_no_prerelease_deps.py" '
                                       '${MODE:+--mode "$MODE"} .')
         self.assertEqual(only["env"], {"MODE": "${{ inputs.mode }}"})
-        for wf, job in (("no-prerelease-deps.yml", "no-prerelease-deps"), ("fast-checks.yml", "fast")):
-            steps = yaml.safe_load((root / ".github/workflows" / wf).read_text())["jobs"][job]["steps"]
-            self.assertIn("./_shared/actions/no-prerelease-deps", [s.get("uses") for s in steps], wf)
-            self.assertNotIn("SPEC = re.compile", (root / ".github/workflows" / wf).read_text(), wf)
+        text = (root / ".github/workflows/fast-checks.yml").read_text()
+        self.assertIn("./_shared/actions/no-prerelease-deps", [s.get("uses") for s in yaml.safe_load(text)["jobs"]["fast"]["steps"]])
+        self.assertNotIn("SPEC = re.compile", text)
 
 
 NEXT_LOCK = "importers:\n  .:\n    dependencies:\n      '@onepeek/ui':\n        specifier: 1.0.0-next.20261101173547\n        version: 1.0.0-next.20261101173547\n"

@@ -24,12 +24,10 @@ SECRET_CONTEXT = r"\$\{\{[^}]*(?<![\w.-])secrets\."
 CHECKS = [("pins", "pins", "pins"), ("secrets", "secrets", "gitleaks"),
           ("no-prerelease-deps", "no-prerelease-deps", "no-prerelease-deps"), ("docs", "docs", "docs"),
           ("contract", "contract", "contract")]
-# The old check workflows, kept with their job names, inputs and secrets until every caller has moved (expand first).
+# The old check workflows still called (T411 deleted contract.yml and no-prerelease-deps.yml), kept with their job names, inputs and secrets until every caller has moved (expand first).
 OLD = {
     "pins.yml": ("pins", ["runner"], ["AGENTS_APP_CLIENT_ID", "AGENTS_APP_PRIVATE_KEY"], "pins"),
     "secret-scan.yml": ("gitleaks", ["runner"], [], "gitleaks"),
-    "contract.yml": ("contract", ["runner", "role", "base_ref"], ["AGENTS_APP_CLIENT_ID", "AGENTS_APP_PRIVATE_KEY"], "contract"),
-    "no-prerelease-deps.yml": ("no-prerelease-deps", ["runner"], [], "no-prerelease-deps"),
 }
 
 
@@ -353,7 +351,7 @@ class Version(unittest.TestCase):
         self.assertEqual((out.returncode, sha), (0, "e" * 40))
 
     def test_a_short_or_moving_ref_is_no_pin(self):
-        out, _ = version("contract.yml", "OnePeek/onepeek-infra", "    uses: OnePeek/.github/.github/workflows/contract.yml@dev\n")
+        out, _ = version("pins.yml", "OnePeek/onepeek-infra", "    uses: OnePeek/.github/.github/workflows/pins.yml@dev\n")
         self.assertEqual(out.returncode, 1)
 
 
@@ -362,7 +360,7 @@ class Actions(unittest.TestCase):
 
     def test_every_action_is_composite_with_bash_steps_and_no_secret_context(self):
         names = sorted(p.parent.name for p in ACTIONS.glob("*/action.yml"))
-        self.assertEqual(names, ["contract", "docs", "gitleaks", "local-proof", "no-prerelease-deps", "pins"])
+        self.assertEqual(names, ["contract", "docs", "gitleaks", "no-prerelease-deps", "pins"])
         for path in ACTIONS.glob("*/action.yml"):
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
             self.assertEqual(doc["runs"]["using"], "composite", path)

@@ -1,4 +1,4 @@
-"""Choose which `terraform test` suites a pull request must run (used by .github/workflows/terraform-checks.yml).
+"""Choose which `terraform test` suites a pull request must run (used by onepeek-infra's checks.yml, at its pin).
 
 A suite is a directory with a `*.tftest.hcl` file: the folder above its `tests/` folder (any depth under tests/), else
 the folder holding the file. Release pull requests (base `release`), pushes, schedules and manual runs run every suite.

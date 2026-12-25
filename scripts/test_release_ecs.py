@@ -384,7 +384,7 @@ class ArchitectureAwareTools(unittest.TestCase):
     text = (WORKFLOWS / "release-ecs.yml").read_text(encoding="utf-8")
 
     def test_qemu_runs_only_off_arm64(self):
-        for name in ("release-ecs.yml", "deploy-ecs.yml"):
+        for name in ("release-ecs.yml",):
             doc = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
             found = 0
             for job in doc["jobs"].values():
