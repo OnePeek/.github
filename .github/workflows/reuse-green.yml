@@ -3,7 +3,9 @@
 # workflow file (or of `source_workflow`, a file of the same repository), at the source commit and with event `source_event`, concluded success, every job named in `gates`
 # concluded success there, and that run tested the same tree as this checkout. Anything not proven (no such run, a
 # failed or cancelled one, a skipped gate job, a missing or expired tested-tree record, a different tree, a failed read)
-# answers `reused=false` and the caller runs its full gates. One summary line either way. Logic and rules:
+# answers `reused=false` and the caller runs its full gates, or, when the only thing missing is the same tree
+# (`source_green=true`, T411), a short job on the merged tree. That job must never carry the name of a gate: a later reuse
+# would read it as that gate's pass. One summary line either way. Logic and rules:
 # scripts/reuse_green.py at the caller's pin.
 #
 # Sources:
@@ -77,6 +79,9 @@ on:
       reused:
         description: "true when the source run proved the same tree green; false otherwise (run the full gates)."
         value: ${{ jobs.reuse.outputs.reused }}
+      source_green:
+        description: "true when the source run was green (rules 1, 2, 3 and 5 of scripts/reuse_green.py) but tested another tree (T411): the caller may check the merged tree with a short job instead of its full gates. false otherwise, and whenever reused is true or a read failed."
+        value: ${{ jobs.reuse.outputs.source_green }}
       source_run:
         description: "The URL of the source run that was considered, or empty."
         value: ${{ jobs.reuse.outputs.source_run }}
@@ -97,6 +102,7 @@ jobs:
       pull-requests: read   # the pull request merged as a commit
     outputs:
       reused: ${{ steps.reuse.outputs.reused || 'false' }}
+      source_green: ${{ steps.reuse.outputs.source_green || 'false' }}
       source_run: ${{ steps.reuse.outputs.source_run }}
       source_run_id: ${{ steps.reuse.outputs.source_run_id }}
     steps:

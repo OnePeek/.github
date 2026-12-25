@@ -81,9 +81,16 @@ def env(**over):
     return base
 
 
-def decide(fake, **over):
+def full(fake, **over):
+    """rg.run's whole answer: (exit code, reused, source_green, url, line)."""
     with mock.patch.object(rg, "gh", fake), mock.patch.object(rg, "download", fake.download):
         return rg.run(env(**over))
+
+
+def decide(fake, **over):
+    code, reused, green, url, line = full(fake, **over)
+    assert not (reused and green), line  # never both, in any test here
+    return code, reused, url, line
 
 
 class PushSource(unittest.TestCase):
@@ -219,6 +226,81 @@ class PullRequestSource(unittest.TestCase):
             self.assertIn("no pull request merged into dev", line)
 
 
+class SourceGreen(unittest.TestCase):
+    """T411: source_green is true only for a green source run at the pull request's final head that tested another tree."""
+
+    fake = PullRequestSource.fake
+
+    def green(self, fake, **over):
+        code, reused, green, _, line = full(fake, **{"SOURCE_EVENT": "pull_request", "SHA": DEV_SHA, "PR_HEAD_SHA": "",
+                                                     "WORKFLOW_REF": f"{REPO}/{WF}@refs/heads/dev", **over})
+        self.assertEqual(code, 0, line)
+        self.assertFalse(reused and green, line)
+        return green, line
+
+    def other(self, **over):
+        return self.fake(record=f"{OTHER_TREE} {WF} 1\n", **over)
+
+    def test_green_at_the_final_head_with_another_tree(self):
+        green, line = self.green(self.other())
+        self.assertTrue(green, line)
+        self.assertIn("different tree", line)
+        self.assertIn("source_green", line)
+        self.assertEqual(len(line.splitlines()), 1)
+
+    def test_the_same_tree_is_reused_not_source_green(self):
+        self.assertFalse(self.green(self.fake())[0])
+
+    def test_a_red_cancelled_or_missing_run_is_not(self):
+        for conclusion in ("failure", "cancelled", "timed_out", "skipped", None):
+            fake = self.other()
+            fake.runs = [run_rec(21, conclusion, sha=PR_HEAD, event="pull_request")]
+            self.assertFalse(self.green(fake)[0], conclusion)
+        fake = self.other()
+        fake.runs = [run_rec(21, sha=OTHER_TREE, event="pull_request")]  # green, but not at the final head
+        self.assertFalse(self.green(fake)[0])
+        self.assertFalse(self.green(self.other(pulls=[]))[0])
+
+    def test_a_gate_that_did_not_pass_is_not(self):
+        for result in ("skipped", "failure", "cancelled"):
+            fake = self.other()
+            fake.jobs = {21: [{**j, "conclusion": result} if j["name"] == "coverage" else j for j in JOBS_GREEN]}
+            self.assertFalse(self.green(fake)[0], result)
+
+    def test_a_tree_that_was_not_read_is_not_another_tree(self):
+        for fake in (self.other(artifacts=[]), self.other(artifacts=[{"name": "tested-tree", "expired": True}]),
+                     self.fake(record=None), self.fake(record="junk\n"),
+                     self.fake(record=f"{OTHER_TREE} .github/workflows/e2e.yml 1\n")):
+            self.assertFalse(self.green(fake)[0])
+        self.assertFalse(self.green(self.other(), GATE_VERSION="2")[0])
+
+    def test_any_failed_read_is_false(self):
+        for path in ("/pulls", "/runs?", "/jobs", "/artifacts"):
+            fake = self.other()
+            fake.fail = path
+            green, line = self.green(fake)
+            self.assertFalse(green, path)
+            self.assertIn("a read failed", line, path)
+
+    def test_a_named_artifact_must_be_live(self):
+        tree, unit = {"name": "tested-tree", "expired": False}, {"name": "coverage-unit", "expired": False}
+        self.assertTrue(self.green(self.other(artifacts=[tree, unit]), ARTIFACTS="coverage-unit")[0])
+        for arts in ([tree], [tree, {**unit, "expired": True}]):
+            green, line = self.green(self.other(artifacts=arts), ARTIFACTS="coverage-unit")
+            self.assertFalse(green, line)
+            self.assertIn("no artifact coverage-unit", line)
+
+    def test_main_writes_it_and_no_run_id(self):
+        fake = FakeGh(runs=[run_rec(11)], jobs={11: JOBS_GREEN}, trees={DEV_SHA: OTHER_TREE})
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d, "out")
+            with mock.patch.dict(os.environ, {**env(), "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": ""}), \
+                    mock.patch.object(rg, "gh", fake), mock.patch("builtins.print"):
+                self.assertEqual(rg.main(), 0)
+            self.assertEqual(out.read_text(), "reused=false\nsource_green=true\n"
+                             f"source_run=https://github.com/{REPO}/actions/runs/11\nsource_run_id=\n")
+
+
 class Artifacts(unittest.TestCase):
     """S11: a dev push passes the reused pull request run's artifacts on (backend unit coverage data)."""
 
@@ -311,7 +393,7 @@ class Inputs(unittest.TestCase):
             with mock.patch.dict(os.environ, {**env(), "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)}), \
                     mock.patch.object(rg, "gh", fake), mock.patch("builtins.print"):
                 self.assertEqual(rg.main(), 0)
-            self.assertEqual(out.read_text(), f"reused=true\nsource_run=https://github.com/{REPO}/actions/runs/11\nsource_run_id=11\n")
+            self.assertEqual(out.read_text(), f"reused=true\nsource_green=false\nsource_run=https://github.com/{REPO}/actions/runs/11\nsource_run_id=11\n")
             self.assertEqual(len(summary.read_text().splitlines()), 1)
 
 
@@ -326,12 +408,14 @@ class ReuseWorkflow(unittest.TestCase):
         self.assertTrue(call["inputs"]["gates"]["required"])
         self.assertTrue(call["inputs"]["source_event"]["required"])
         self.assertEqual(call["inputs"]["source_branch"]["default"], "dev")
-        self.assertEqual(sorted(call["outputs"]), ["reused", "source_run", "source_run_id"])
+        self.assertEqual(sorted(call["outputs"]), ["reused", "source_green", "source_run", "source_run_id"])
         job = WORKFLOW["jobs"]["reuse"]
         self.assertEqual(job["runs-on"], "${{ inputs.runner == 'public-hosted' && 'ubuntu-latest' || inputs.runner == "
                                          "'canary' && 'onepeek-arm64-canary' || 'onepeek-arm64-small' }}")
         self.assertEqual(job["permissions"], {"actions": "read", "contents": "read", "pull-requests": "read"})
-        self.assertEqual(job["outputs"]["reused"], "${{ steps.reuse.outputs.reused || 'false' }}")
+        for name in ("reused", "source_green"):
+            self.assertEqual(job["outputs"][name], "${{ steps.reuse.outputs.%s || 'false' }}" % name)
+            self.assertEqual(call["outputs"][name]["value"], "${{ jobs.reuse.outputs.%s }}" % name)
 
     def test_values_come_in_through_env_and_the_script_runs_at_the_pin(self):
         steps = WORKFLOW["jobs"]["reuse"]["steps"]
