@@ -360,7 +360,7 @@ class ReadyWorkflow(unittest.TestCase):
                                   "'canary' && 'onepeek-arm64-canary' || inputs.runner == 'shard' && 'onepeek-arm64' "
                                   "|| 'onepeek-arm64-small' }}")  # shard: T356, decision 1489
         inputs = self.DOC[True]["workflow_call"]["inputs"]
-        self.assertEqual(sorted(inputs), ["always_block", "needs", "reproduce", "reuse_skippable", "reused", "runner",
+        self.assertEqual(sorted(inputs), ["always_block", "budgets", "needs", "reproduce", "reuse_skippable", "reused", "runner",
                                          "skip_draft", "skippable", "tested_tree", "warn"])
         self.assertTrue(inputs["needs"]["required"])
         self.assertEqual(inputs["runner"]["default"], "onepeek")  # existing callers keep the small class
