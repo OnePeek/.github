@@ -1,0 +1,104 @@
+# The release lock as steps (onepeek-docs architecture/lld/infra/foundation-playbook.md §5.4, §5.4a; T411). One lock code,
+# lock.sh beside this file, for release-ecs.yml, operate.yml and release-lock.yml. A workflow checks OnePeek/.github out at
+# its own commit (job.workflow_sha) into _gh and uses ./_gh/actions/release-lock.
+#   take      take the scope's keys, waiting holding nothing; outputs the token and the run attempt that took them.
+#   phase     write `phase` (and `fields`) into this run's record; fails when the run has lost the lock.
+#   release   free a record that has ended (phase locked or done); refuses migrating and rolling, which need put-back.
+#   put-back  end this run's record by its phase, whatever happened: locked or done, free it; migrating, wait for the
+#             migrate task first; rolling, put every service back on the revision stored IN THE RECORD, then free it. It
+#             needs no output of an earlier job: without a token it finds the record by repository, run and attempt.
+# The job has assumed the deploy role; a job that takes also has id-token: write (a long wait mints its session again).
+name: release-lock
+description: Take, move, free or put back the release lock of one scope.
+
+inputs:
+  mode:
+    description: take, phase, release or put-back.
+    required: true
+  scope:
+    description: The lock scope, infra, backend, web or mcp.
+    required: true
+  environment:
+    description: Environment; the lock is in the onepeek-<environment>-deploy bucket.
+    required: true
+  token:
+    description: The take's token output. Empty is allowed for put-back only.
+    default: ""
+  phase:
+    description: "Mode phase: locked, migrating, rolling or done."
+    default: ""
+  fields:
+    description: "Mode phase: a JSON object of record fields to set; null removes one."
+    default: ""
+  infra-edge:
+    description: "Mode take: 1 waits while an infra release is queued or running (every app release)."
+    default: ""
+  runs-token:
+    description: "Mode take: a token with Actions read on every repository that takes the lock."
+    default: ""
+  app-client-id:
+    description: "Mode take: the agents' GitHub App, to mint runs-token again inside a long wait."
+    default: ""
+  app-private-key:
+    description: "Mode take: the App's private key."
+    default: ""
+  role-to-assume:
+    description: "Mode take: the role to assume again inside a long wait."
+    default: ""
+  github-token:
+    description: "Mode put-back: a token with Issues write, for the issue that names a put-back."
+    default: ""
+
+outputs:
+  token:
+    description: "Mode take: names this take; pass it to every later call."
+    value: ${{ steps.lock.outputs.token }}
+  attempt:
+    description: "Mode take: the run attempt that holds the lock, empty when none does."
+    value: ${{ steps.lock.outputs.attempt }}
+
+runs:
+  using: composite
+  steps:
+    - id: lock
+      # The runner's default for a workflow step, not `bash` (which adds pipefail): the code ran under this one as pasted.
+      shell: bash -e {0}
+      env:
+        MODE: ${{ inputs.mode }}
+        NAME: onepeek-${{ inputs.environment }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        LOCK_SCOPE: ${{ inputs.scope }}
+        LOCK_TOKEN: ${{ inputs.token }}
+        PHASE: ${{ inputs.phase }}
+        FIELDS: ${{ inputs.fields }}
+        LOCK_INFRA_EDGE: ${{ inputs.infra-edge }}
+        LOCK_GH_TOKEN: ${{ inputs.runs-token }}
+        # Minted again every 50 minutes inside a wait (playbook §5.4a rule 4): the same App, repositories and permissions,
+        # the same role and session name. The key reaches only this step's environment and is never printed.
+        LOCK_APP_CLIENT_ID: ${{ inputs.app-client-id }}
+        LOCK_APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
+        LOCK_APP_REPOS: backend-service,onepeek-web,onepeek-infra,mcp-athena
+        LOCK_APP_PERMISSIONS: '{"actions": "read", "contents": "read"}'
+        LOCK_ROLE_ARN: ${{ inputs.role-to-assume }}
+        LOCK_ROLE_SESSION: ${{ github.event.repository.name }}-${{ github.run_id }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        . "${GITHUB_ACTION_PATH}/lock.sh"
+        case "${MODE}" in
+          take)
+            # A random token names this take; later calls get it through the job outputs and act only on a match.
+            LOCK_TOKEN=$(python3 -c "import secrets;print(secrets.token_hex(16))")
+            echo "token=${LOCK_TOKEN}" >> "$GITHUB_OUTPUT"
+            lock_take
+            echo "attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT" ;;
+          phase)
+            if [ -z "${LOCK_TOKEN}" ]; then echo "::error::Mode phase needs the take's token."; exit 1; fi
+            case "${PHASE}" in locked|migrating|rolling|done) ;; *) echo "::error::phase must be locked, migrating, rolling or done, not '${PHASE}'."; exit 1 ;; esac
+            lock_write_phase "${PHASE}" "${FIELDS}" ;;
+          release)
+            if [ -z "${LOCK_TOKEN}" ]; then echo "::error::Mode release needs the take's token."; exit 1; fi
+            LOCK_RELEASE_ONLY=1
+            lock_finish ;;
+          put-back) lock_finish ;;
+          *) echo "::error::mode must be take, phase, release or put-back, not '${MODE}'."; exit 1 ;;
+        esac
