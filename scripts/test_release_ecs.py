@@ -1356,8 +1356,10 @@ esac"""
     def test_the_rollout_wait_ends_only_after_ecs_s_own_bake(self):
         # The bake moved into ECS: the rollout's wait must still require rolloutState COMPLETED and fail on an ECS rollback.
         roll = step("deploy", "Verify, render, register and update each order")
-        self.assertIn('state == "COMPLETED"', roll)
-        self.assertIn("was rolled back by ECS (circuit breaker/alarm)", roll)
+        # The step calls the one stability wait of the lock's file (T411), which StableWait runs for real.
+        self.assertLess(roll.index(". _gh/actions/release-lock/lock.sh"), roll.index("if ! rollout_wait "))
+        self.assertIn('state == "COMPLETED"', STABLE_FN)
+        self.assertIn("was rolled back by ECS (circuit breaker/alarm)", STABLE_FN)
 
     def test_an_unreadable_alarm_list_fails_the_watch_and_never_skips_it(self):
         script = step("finish", "No deploy alarm of the rolled services")
