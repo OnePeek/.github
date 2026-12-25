@@ -965,6 +965,7 @@ class SameLockEverywhere(unittest.TestCase):
                         callers.setdefault(name, []).append((job, "source"))
         self.assertEqual(callers, {
             "release-ecs": [("prepare", "take"), ("deploy", "source"), ("deploy", "source"), ("deploy", "source"),
+                            ("deploy", "source"),   # the watch after healthy (T411)
                             ("finish", "source"), ("finish", "phase"), ("finish", "put-back")],
             "operate": [("lock", "take"), ("operate", "source"), ("unlock", "put-back")],
             "release-lock": [("lock", "source")]})

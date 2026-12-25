@@ -12,7 +12,8 @@ exact file, checked out from OnePeek/.github at the workflow's own commit. It po
     failed step: <job> / <step>                          (FAILED and ROLLED BACK only, when the jobs API says)
     <run> | <PR #n> | <commit>                           (Slack links)
 
-RESULT is ROLLED BACK (ROLLBACK=success), else CANCELLED (a needed job was cancelled), else FAILED (a needed job failed,
+With PROGRESS=watching (release-ecs.yml's deploy job, finish-when: healthy; T411) RESULT is "live, still watching" and
+one line says what is still watched; the message above still follows at the end. Else RESULT is ROLLED BACK (ROLLBACK=success), else CANCELLED (a needed job was cancelled), else FAILED (a needed job failed,
 or WATCH is set and is not success), else SUCCESS; the tag's result (TAG: the tag step's outcome in release-ecs.yml since T356 S7) never counts. Nothing is posted at the start of a release (the channel stays quiet).
 
 It never fails or slows a release: an unset SLACK_WEBHOOK is one ::warning:: and no post (F680: visible); a Slack error or timeout
@@ -20,7 +21,7 @@ It never fails or slows a release: an unset SLACK_WEBHOOK is one ::warning:: and
 URL is never printed or put on a command line: curl reads it from its standard input (--config -), and any output of
 curl is scrubbed of it before it is shown.
 
-Environment: SLACK_WEBHOOK, ENVIRONMENT, VERSION, RESULTS (a JSON list of the needed jobs' results, the workflow's
+Environment: PROGRESS (optional), SLACK_WEBHOOK, ENVIRONMENT, VERSION, RESULTS (a JSON list of the needed jobs' results, the workflow's
 `toJSON(needs.*.result)`; in release-ecs.yml's finish job, plus that job's status before its tag step), ROLLBACK, WATCH (optional), STATUS and STATUS_PATH (optional), STARTED (epoch seconds,
 optional), HEAD_MESSAGE (optional), ALERTS_CHANNEL (optional: the Slack channel the environment's deploy alarms post to,
 the caller's input; unset, the line says "the alerts channel"), TAG and TAG_NOTE (optional: the tag step's outcome and
@@ -46,6 +47,10 @@ CURL = ["curl", "--silent", "--show-error", "--fail", "--max-time", "10", "--ret
 CURL_TIMEOUT = 30  # seconds: two tries of at most 10 each, plus the retry's wait; a hung curl is killed
 API_TIMEOUT = 10
 ROLLED_OUT = "rolled out; after the bake a deploy alarm only notifies (no automatic rollback): it posts to %s"
+# T411: release-ecs.yml's deploy job with finish-when: healthy (PROGRESS=watching), before ECS's deploy-alarm bake.
+LIVE = "live, still watching"
+WATCHING = ("every service runs this release and is healthy; the deploy alarms are watched for some more minutes: an alarm "
+            "puts every service back. A second message gives the end result, and the version tag comes only then")
 PR = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)\s*$")
 
 
@@ -139,7 +144,7 @@ def first_start(jobs: list) -> int | None:
 
 
 def build_message(env: dict, jobs: list | None = None, now: int | None = None) -> str:
-    result = result_of(env)
+    result = LIVE if env.get("PROGRESS") == "watching" else result_of(env)
     if jobs is None:
         need_api = result in ("FAILED", "ROLLED BACK") or not env.get("STARTED")
         jobs = api_jobs(env) if need_api else []
@@ -162,6 +167,8 @@ def build_message(env: dict, jobs: list | None = None, now: int | None = None) -
     if env.get("STATUS") and env["STATUS"] != "skipped":  # RV-113: a failed or cancelled run never reached the check
         facts.append("%s: %s" % (escape(env.get("STATUS_PATH") or "status")[:40], escape(env["STATUS"])[:20]))
     lines.append(" | ".join(facts))
+    if result == LIVE:
+        lines.append(WATCHING)
     if result == "SUCCESS" and "WATCH" in env:
         # REL-FAST (founder 2026-11-18): the release ends at stable + smoke; ECS's deploy-alarm bake (in the rollout) is the
         # only automatic rollback. The deploy alarms stay on after it and only notify: the slack-alerts function posts them

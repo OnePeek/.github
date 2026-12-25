@@ -21,12 +21,14 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 HOOK = "https://hooks.slack.example/services/T000/B000/s3cr3tW3bh00k"
 # The fail-open policy: the only jobs of the release workflows that may carry continue-on-error (job or step) or swallow
 # an error. Everything else in a release fails closed.
-FAIL_OPEN = {("release-ecs.yml", "finish"), ("release-ecs.yml", "build-extra"), ("release-notify.yml", "notify")}
+FAIL_OPEN = {("release-ecs.yml", "finish"), ("release-ecs.yml", "build-extra"), ("release-ecs.yml", "deploy"),
+             ("release-notify.yml", "notify")}
 # T356 S7: release-ecs.yml's notice is five steps at the end of its finish job (one job hop saved), so there only those
 # steps, and the results step that feeds them, may carry continue-on-error; the job itself fails closed.
 # T411: build-extra's lookup of a finished sandbox image (and the code it needs) falls back to the build, and its late
 # tag tree-<key> only helps the next release; its scan, signature, promote and record steps fail closed.
 FAIL_OPEN_STEPS = {("release-ecs.yml", "finish"): {"results", "notify-sha", "notify-shared", "budget-file", "budget", None},  # None: the post step
+                   ("release-ecs.yml", "deploy"): {"live"},  # T411: the notice "live, still watching"
                    ("release-ecs.yml", "build-extra"): {"gh-code", "lookup", "tree-tag"}}
 
 
@@ -78,6 +80,20 @@ FAILED_JOBS = [
 
 
 class Message(unittest.TestCase):
+    def test_live_still_watching(self):
+        # T411: the deploy job's notice names no end result: no RESULTS, WATCH or tag yet.
+        env = {k: v for k, v in base_env(PROGRESS="watching").items() if k not in ("RESULTS", "ROLLBACK", "WATCH", "STATUS", "STATUS_PATH")}
+        text = nr.build_message(env, jobs=[], now=NOW)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "[backend-service] 0.7.0 -> preprod: live, still watching")
+        self.assertEqual(lines[1], "commit abcdef1 | took 12m 03s")
+        self.assertIn("an alarm puts every service back", lines[2])
+        self.assertIn("the version tag comes only then", lines[2])
+        self.assertEqual(len(lines), 4)
+        for word in ("SUCCESS", "FAILED", "rolled out;"):
+            self.assertNotIn(word, text)
+        self.assertIn("SUCCESS", nr.build_message(base_env(PROGRESS=""), jobs=[], now=NOW))
+
     def test_success(self):
         text = nr.build_message(base_env(), jobs=[], now=NOW)
         self.assertEqual(text.splitlines(), [
