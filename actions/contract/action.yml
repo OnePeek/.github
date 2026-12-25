@@ -1,6 +1,6 @@
 # Shared check body: the contract between repos (onepeek-docs decisions/founder-decisions.md decision 153;
-# architecture/lld/infra/delivery-pipelines.md §6.1 row "contract between repos"). One implementation for contract.yml
-# (the `contract` job) and fast-checks.yml (a step of the `fast` job) (decision 180; delivery-pipelines.md §9.1 "Tiny
+# architecture/lld/infra/delivery-pipelines.md §6.1 row "contract between repos"). Run by fast-checks.yml
+# (a step of the `fast` job) (decision 180; delivery-pipelines.md §9.1 "Tiny
 # jobs merged", orchestrator ruling R-S2i-1). The calling repo is taken at the pull request; the other repos at dev for
 # a pull request into dev; for a release pull request, at their release candidate: the head commit of their open
 # dev -> release pull request, else their release branch, so what is checked is the exact version that ships; and at

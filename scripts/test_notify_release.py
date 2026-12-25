@@ -30,7 +30,7 @@ FAIL_OPEN_STEPS = {("release-ecs.yml", "finish"): {"results", "notify-sha", "not
 def ecs_notify_steps() -> list:
     """release-ecs.yml's notice: the last three steps of its finish job."""
     return load("release-ecs.yml")["jobs"]["finish"]["steps"][-3:]
-RELEASE_WORKFLOWS = ("release-ecs.yml", "release-notify.yml", "release-lock.yml", "operate.yml", "deploy-ecs.yml")
+RELEASE_WORKFLOWS = ("release-ecs.yml", "release-notify.yml", "release-lock.yml", "operate.yml")
 NOW = 1_800_000_000
 
 # A stand-in curl: records its argv and standard input, then behaves as CURL_MODE says.

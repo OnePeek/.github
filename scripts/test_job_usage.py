@@ -19,10 +19,10 @@ import job_usage as ju  # noqa: E402
 
 ROOT = Path(__file__).parent.parent
 WORKFLOWS = ROOT / ".github/workflows"
-# Jobs on our runners that do not measure: pins.yml, the release paths (release-*, deploy-ecs, operate: the stateful
+# Jobs on our runners that do not measure: pins.yml, the release paths (release-*, operate: the stateful
 # on-demand class, not sized by S0) and spot-rerun (a workflow_run follow-up).
-NOT_MEASURED = {"pins.yml", "release-ecs.yml", "release-lock.yml", "release-notify.yml", "release-tag.yml", "deploy-ecs.yml", "operate.yml",
-                "spot-rerun.yml", "change-scope.yml",  # change-scope: one classifier step, seconds (PROC-CI-SCOPE)
+NOT_MEASURED = {"pins.yml", "release-ecs.yml", "release-lock.yml", "release-notify.yml", "release-tag.yml", "operate.yml",
+                "spot-rerun.yml",
                 "build-image.yml"}  # T356 S11: release-ecs.yml's build steps, moved; measured like them (not)
 STEP_IF = "${{ always() && runner.environment != 'github-hosted' }}"
 # The step's run: a verbatim copy of scripts/job_usage.py, written to the runner's temp folder and run isolated.
@@ -322,8 +322,8 @@ class Workflows(unittest.TestCase):
             self.assertEqual(step.get("env"), {"RUNNER_CLASS": cls, "RUNNER_INPUT": "${{ inputs.runner }}"}, where)
             self.assertEqual(sum(1 for s in job["steps"] if s.get("run") == run), 1, where)
         # fast-checks.yml fast joined with decision 180; ready.yml ready (GH-1); depends-on.yml gone (A2b)
-        # T210: terraform-checks.yml tests-1..3; T356: reuse-green.yml reuse
-        self.assertEqual(len(seen), 15, seen)
+        # T356: reuse-green.yml reuse; T411: the eight workflows nobody called are gone (nine measured jobs)
+        self.assertEqual(len(seen), 6, seen)
 
     def test_jobs_not_measured_have_no_step(self):
         for name, job_id, job in self.jobs():

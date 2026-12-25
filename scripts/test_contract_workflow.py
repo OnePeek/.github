@@ -1,4 +1,4 @@
-"""Tests of .github/workflows/contract.yml and its body, actions/contract/action.yml (decision 153; delivery-pipelines §6.1
+"""Tests of actions/contract/action.yml, run by fast-checks.yml (decision 153; delivery-pipelines §6.1
 row "contract between repos"; the body moved to the composite action with decision 180, ruling R-S2i-1).
 Run: python -m unittest discover -s scripts -p 'test_*.py'"""
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/contract.yml"
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/fast-checks.yml"
 ACTION = Path(__file__).resolve().parents[1] / "actions/contract/action.yml"
 DOC = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 STEPS = yaml.safe_load(ACTION.read_text(encoding="utf-8"))["runs"]["steps"]
@@ -158,7 +158,7 @@ class AppToken(unittest.TestCase):
         self.assertNotIn("ORG_READ_TOKEN", ACTION.read_text(encoding="utf-8"))
 
     def test_the_workflow_passes_its_inputs_and_the_app_secrets_to_the_action(self):
-        steps = DOC["jobs"]["contract"]["steps"]
+        steps = DOC["jobs"]["fast"]["steps"]
         call = next(s for s in steps if s.get("uses") == "./_shared/actions/contract")
         self.assertEqual(call["with"], {"role": "${{ inputs.role }}", "base_ref": "${{ inputs.base_ref }}",
                                         "app-client-id": "${{ secrets.AGENTS_APP_CLIENT_ID }}",
