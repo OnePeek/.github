@@ -59,6 +59,9 @@ outputs:
   attempt:
     description: "Mode take: the run attempt that holds the lock, empty when none does."
     value: ${{ steps.lock.outputs.attempt }}
+  found:
+    description: "Modes release and put-back: the phase this run's record was in; empty when no record of this run was there."
+    value: ${{ steps.lock.outputs.found }}
 
 runs:
   using: composite
