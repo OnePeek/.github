@@ -1448,6 +1448,51 @@ class FinishWhenHealthy(unittest.TestCase):
             self.assertIn("stable-at=", output)
             self.assertEqual(calls.count("--services api --output json"), polls, until)
 
+    def recheck(self, then: str):
+        """The rollout of both orders (all healthy), then `then` happens to valkey (order 1), then the check before the notice."""
+        st = step_of("deploy", "Every service is still healthy")
+        up = [["PRIMARY", "f:1", "COMPLETED", 1, 1]]
+        aws = 'cd "$(dirname "$0")"\nif [ -e later ]; then case "$*" in *valkey*) ' + then + ";; esac; fi\n" + HEALTH_AWS
+        script = ("(\n" + step("deploy", "Verify, render, register and update each order") + "\n)\ntouch later\n"
+                  + "export LOCK_STABLE_SEEN=%s LOCK_STABLE_UNTIL=%s\n" % (st["env"]["LOCK_STABLE_SEEN"], st["env"]["LOCK_STABLE_UNTIL"])
+                  + "EXPECTED=$(sed -n 's/^expected=//p' \"$GITHUB_OUTPUT\")\n" + script_of(st))
+        out, calls, output = run_step(script, aws, {
+            "IMAGE_REF": REF, "SIGNING_KEY": "k", "DRY_RUN": "false", "GITHUB_RUN_ID": "9", "ORDERS": '[["valkey"], ["api", "worker"]]',
+            "ROLLOUT": json.dumps([up]), "TASKS": '[[["f:1", "RUNNING", "HEALTHY"]]]', "LOCK_STABLE_UNTIL": "healthy"},
+            files={"ds.py": DESCRIBE_PY, "ts.py": TASKS_PY}, extra_stubs={"sleep": "exit 0"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)   # it never fails the release
+        self.assertIn("stable-at=", output)   # the rollout itself passed
+        return out, output
+
+    def test_the_check_before_the_notice_passes_when_every_service_is_still_healthy(self):
+        out, output = self.recheck(":")
+        self.assertIn("live=true\n", output, out.stdout + out.stderr)
+        for svc in ("valkey", "api", "worker"):   # every order's services
+            self.assertIn("no older task left): %s." % svc, out.stdout.split("valkey ->")[1])
+        self.assertNotIn("::warning::", out.stdout)
+
+    def not_live(self, then: str):
+        out, output = self.recheck(then)
+        self.assertIn("live=false\n", output, out.stdout)
+        self.assertNotIn("live=true", output)
+        self.assertIn("::warning::Not every service is healthy right before the notice", out.stdout)
+        self.assertNotIn("::error::", out.stdout)   # the release may still succeed
+        return out
+
+    def test_an_order_1_service_that_rolls_back_during_order_2_gives_no_live(self):
+        for state in ("IN_PROGRESS", "COMPLETED"):
+            out = self.not_live("export ROLLOUT='%s'" % json.dumps([[["PRIMARY", "f:0", state, 1, 1]]]))
+            self.assertIn("valkey was rolled back by ECS", out.stdout)
+
+    def test_a_task_that_dies_during_the_sandbox_step_gives_no_live_even_when_ecs_calls_the_rollout_completed(self):
+        self.not_live("export ROLLOUT='%s' TASKS='[[]]'" % json.dumps([[["PRIMARY", "f:1", "COMPLETED", 0, 1]]]))
+        self.not_live("export TASKS='%s'" % json.dumps([[["f:1", "RUNNING", "UNHEALTHY"]]]))
+
+    def test_an_unreadable_check_before_the_notice_gives_no_live(self):
+        for rollout in ("ERROR", "GARBLED"):
+            self.not_live("export ROLLOUT='[\"%s\"]'" % rollout)
+        self.not_live("export TASKS='[\"ERROR\"]'")
+
     def watch(self, rollout, expected=WANT):
         st = step_of("deploy", "Watch until ECS has finished")
         return run_step(st["run"], HEALTH_AWS, {"ROLLOUT": json.dumps(rollout), "EXPECTED": expected, "LOCK_STABLE_SEEN": st["env"]["LOCK_STABLE_SEEN"]},
@@ -1484,11 +1529,19 @@ class FinishWhenHealthy(unittest.TestCase):
         steps = self.deploy["steps"]
         ids = [s.get("id") for s in steps]
         live, bake = steps[ids.index("live")], steps[ids.index("bake")]
-        self.assertEqual(ids.index("bake"), ids.index("live") + 1)
-        self.assertTrue(steps[ids.index("live") - 1]["name"].startswith("Verify, render, check the launch settings, register ops"))
+        recheck, said = steps[ids.index("live") - 1], steps[ids.index("live") + 1]
+        self.assertEqual(ids.index("bake"), ids.index("live") + 2)
+        self.assertEqual(recheck["id"], "recheck")   # nothing between the check and the notice
+        self.assertTrue(steps[ids.index("live") - 2]["name"].startswith("Verify, render, check the launch settings, register ops"))
         self.assertTrue(steps[-1]["name"].startswith("The ECS rollout phases"))
-        for s in (live, bake):
+        for s in (recheck, bake):
             self.assertEqual(s["if"], "${{ !inputs.dry-run && inputs.finish-when == 'healthy' }}")   # success() is implied
+        self.assertEqual(live["if"], "${{ !inputs.dry-run && inputs.finish-when == 'healthy' && steps.recheck.outputs.live == 'true' }}")
+        self.assertIs(recheck["continue-on-error"], True)   # it hangs or breaks: no live, and the release goes on
+        self.assertEqual(recheck["env"]["EXPECTED"], bake["env"]["EXPECTED"])
+        self.assertEqual(said["if"], "${{ steps.live.outputs.said == 'true' }}")
+        self.assertEqual(self.deploy["outputs"]["said-live"],
+                         "${{ steps.live.outcome == 'skipped' && 'no' || steps.live.outputs.said || 'unknown' }}")
         self.assertEqual(live["env"]["PROGRESS"], "watching")
         self.assertNotIn("continue-on-error", bake)   # a failed watch fails deploy, so finish puts every service back
         roll = steps[ids.index("roll")]
@@ -1504,7 +1557,8 @@ class FinishWhenHealthy(unittest.TestCase):
         self.assertNotIn("lock_finish", text)
         self.assertNotIn("lock_write_phase done", text)
         self.assertIn("deploy", RELEASE["jobs"]["finish"]["needs"])
-        self.assertNotIn("finish-when", json.dumps(RELEASE["jobs"]["finish"]))   # one path, whatever the input
+        # One path, whatever the input: only the last notice reads it (to take "live" back after a dead machine).
+        self.assertNotIn("finish-when", json.dumps(RELEASE["jobs"]["finish"]["steps"][:-1]))
 
 
 class BaselineReadiness(unittest.TestCase):
