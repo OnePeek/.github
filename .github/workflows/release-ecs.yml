@@ -1838,3 +1838,155 @@ jobs:
           TAG: ${{ steps.tag.outcome }}
           TAG_NOTE: ${{ steps.tag.outputs.note }}
         run: python3 -I _gh/scripts/notify_release.py
+
+  publish:
+    # After a healthy release only: the version tag, the API client (backend) and the deployment record. It is the one job
+    # that writes to the repository and its packages, and it holds no AWS role (no id-token), as deploy holds the role and
+    # writes nothing to GitHub (decision 1597). The lock is already free and the notice sent. A failure here never rolls
+    # the release back: the run is red and one more message says what is missing; "re-run failed jobs" repeats only this
+    # job, and every step may run twice.
+    # The tag comes first: without it the next release computes this version again, and a client already published under it
+    # would make that release skip its own client. So with no tag there is no client either.
+    needs: [prepare, build, build-extra, deploy]
+    if: ${{ !cancelled() && !inputs.dry-run && needs.deploy.result == 'success' }}
+    runs-on: onepeek-arm64-od
+    timeout-minutes: 30
+    permissions:
+      contents: write # the version tag step (REL-AUTOTAG)
+      packages: write # the API client
+      deployments: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - name: This workflow's own commit (the notifier is read at it)
+        id: notify-sha
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::job.workflow_sha is '${WORKFLOW_SHA}', not a commit SHA: no release notice is posted; the release is not affected."
+          fi
+      - name: OnePeek/.github at that commit (the notifier and the deployment record only)
+        id: notify-shared
+        if: ${{ always() && steps.notify-sha.outputs.ok == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OnePeek/.github
+          ref: ${{ job.workflow_sha }}
+          path: _gh
+          sparse-checkout: |
+            scripts/deployment_record.py
+            scripts/notify_release.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      # REL-AUTOTAG (founder 2026-11-18): the released commit gets v<version> in the caller repo, so the next release
+      # continues from it. The tag already on this commit is fine (a re-run); on another commit (a release queued behind
+      # another used the same version, RV-115) it is a warning and this commit stays untagged. It never moves a tag.
+      - name: Tag the released commit v<version> (idempotent; never moves a tag)
+        id: tag
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "note=the version '${VERSION}' is not x.y.z" >> "$GITHUB_OUTPUT"
+            echo "::error::The version '${VERSION}' is not x.y.z: no tag is made (the release itself is done)."; exit 1
+          fi
+          tag="v${VERSION}"
+          if found=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq '.object.type + " " + .object.sha' 2>/dev/null); then
+            read -r type sha <<< "${found}"
+            if [ "${type}" = "tag" ]; then sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha'); fi
+            if [ "${sha}" = "${GITHUB_SHA}" ]; then
+              echo "${tag} is already on ${GITHUB_SHA::12} (a re-run): nothing to do." >> "$GITHUB_STEP_SUMMARY"; exit 0
+            fi
+            # RV-115: a release queued behind another computes its version before the other's tag exists, so the
+            # version was already used. A warning, never a failure: the next release continues from the newer tag.
+            note="${tag} was already used by ${sha::12}; this release is not tagged (the next release continues from ${tag})"
+            echo "::warning::${note}"; echo "note=${note}" >> "$GITHUB_OUTPUT"; echo "${note}." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${tag}" -f sha="${GITHUB_SHA}" >/dev/null; then
+            echo "note=the GitHub API refused to create ${tag}" >> "$GITHUB_OUTPUT"
+            echo "::error::Creating ${tag} on ${GITHUB_SHA::12} failed: the release itself is done."; exit 1
+          fi
+          echo "Tagged ${GITHUB_SHA::12} ${tag}." >> "$GITHUB_STEP_SUMMARY"
+      # @onepeek/api-client (backend only), generated from the committed OpenAPI file, published to GitHub Packages as the
+      # stable <version> under latest (UC-DEL-001 row 11, T112). A version already published is skipped with a notice.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: ${{ inputs.image == 'backend' }}
+        timeout-minutes: 1
+        with:
+          package_json_file: clients/typescript/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ inputs.image == 'backend' }}
+        timeout-minutes: 2
+        with:
+          node-version-file: clients/typescript/.node-version
+          cache: pnpm
+          cache-dependency-path: clients/typescript/pnpm-lock.yaml
+      - name: API client. Install, generate and build
+        if: ${{ inputs.image == 'backend' }}
+        timeout-minutes: 6
+        working-directory: clients/typescript
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm generate
+          pnpm build
+      - name: API client. Publish the stable version under latest
+        if: ${{ inputs.image == 'backend' }}
+        timeout-minutes: 3
+        working-directory: clients/typescript
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The version '${VERSION}' is not x.y.z: no API client is published."; exit 1
+          fi
+          name=$(npm pkg get name | tr -d '"')
+          if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+            echo "::notice::${name}@${VERSION} is already published (a re-run, or a queued release that reused the version, RV-115); nothing to do."; exit 0
+          fi
+          npm pkg set version="${VERSION}"
+          pnpm publish --tag latest --no-git-checks --access restricted
+      - name: Deployment record in GitHub and the run summary (commit, services, result, durations)
+        if: ${{ !cancelled() && needs.prepare.outputs.commit != '' }}
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          NEXT_VERSION: ${{ needs.prepare.outputs.version }}
+          DIGESTS: ${{ format('{{"{0}":"{1}"{2}}}', inputs.image, needs.prepare.outputs.digest || needs.build.outputs.digest, needs.build-extra.outputs.sandbox && format(',"sandbox":"{0}"', needs.build-extra.outputs.sandbox) || '') }}
+          SERVICES: ${{ needs.deploy.outputs.services }}
+          WATCH: success
+          ROLLBACK: skipped
+          STARTED: ${{ needs.prepare.outputs.started }}
+          STABLE_AT: ${{ needs.deploy.outputs.stable-at }}
+          MERGED_AT: ${{ github.event.head_commit.timestamp }}
+        run: python3 -I _gh/scripts/deployment_record.py
+      - name: One release notice to Slack #deploys (never fails the release)
+        if: ${{ (failure() || cancelled() || steps.tag.outputs.note != '') && steps.notify-shared.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_DEPLOYS_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RESULTS: '["success"]'
+          TAG: ${{ steps.tag.outcome }}
+          TAG_NOTE: ${{ steps.tag.outputs.note }}
+          NOTE: ${{ job.status != 'success' && 'the release is live and stays live, but its publish job did not finish (version tag, API client, deployment record), so re-run failed jobs' || '' }}
+          STARTED: ${{ needs.prepare.outputs.started }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: python3 -I _gh/scripts/notify_release.py
