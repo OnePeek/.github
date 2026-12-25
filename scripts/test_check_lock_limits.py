@@ -37,11 +37,11 @@ class Limits(unittest.TestCase):
 
     def test_the_other_steps_limits_are_read_from_the_workflow(self):
         # finish: the verify steps (68, the delivery probe's 8 included, T230), its deployment record (10), its unlock step (40),
-        # the API client, tag and notice steps (15, T356 S7), the lock's code (3, T411) and 11 untimed fit in 148; a longer
+        # the API client, tag and notice steps (15, T356 S7), the lock's code (3) and the growth guard (2, T411) and 12 untimed fit in 150; a longer
         # deployment record does not.
         record = "        timeout-minutes: 10\n        env:\n          GH_TOKEN: ${{ github.token }}\n          COMMIT: ${{ needs.prepare.outputs.commit }}\n"
         problems = self.check(("release-ecs.yml", record, record.replace("timeout-minutes: 10", "timeout-minutes: 25")))
-        self.assertTrue(any("release-ecs.yml job finish: timeout-minutes 148 is below its wait cap and its other steps' limits, 162 in all" in p
+        self.assertTrue(any("release-ecs.yml job finish: timeout-minutes 150 is below its wait cap and its other steps' limits, 164 in all" in p
                             for p in problems), problems)
 
     def test_every_mode_of_the_lock_action_but_phase_waits(self):

@@ -1334,7 +1334,12 @@ class StableWait(unittest.TestCase):
             steps = RELEASE["jobs"][job_id]["steps"]
             mints = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("aws-actions/configure-aws-credentials@")]
             self.assertTrue(mints, job_id)
-            for start, end in zip(mints, mints[1:] + [len(steps)]):
+            # finish's notice and growth guard (its last steps, from notify-sha on) call no AWS, so the last session need
+            # not cover their limits (T411).
+            last = next((i for i, s in enumerate(steps) if s.get("id") == "notify-sha"), len(steps))
+            for s in steps[last:]:
+                self.assertNotRegex(json.dumps(s), r"\baws\b|cosign|_gh/actions", s.get("name"))
+            for start, end in zip(mints, mints[1:] + [last]):
                 stretch = sum(s.get("timeout-minutes", 0) for s in steps[start + 1:end])
                 self.assertLessEqual(stretch, 55, (job_id, steps[start].get("name"), stretch))
 

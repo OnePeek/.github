@@ -1434,9 +1434,9 @@ jobs:
     runs-on: onepeek-arm64-od
     # Above the sum of its step limits: the verify steps 10 + 5 + 10 + 8 + 8 + 2 + 25 = 68 (the delivery probe 8, T230),
     # the deployment record 10 and the unlock 40 (migrate wait 15, put-back 20), the API client 1 + 2 + 6 + 3 = 12, the
-    # tag 1 and the notice 1 + 1 = 2 (T356 S7), with 11 minutes for the short steps that have no limit of their own
+    # tag 1 and the notice 1 + 1 = 2 (T356 S7), the lock's code 3 and the growth guard 1 + 1 = 2 (T411), with 12 minutes for the short steps that have no limit of their own
     # (RV-111 N1). A named TIMEOUT_EXCEPTIONS entry (playbook §5.4a).
-    timeout-minutes: 148
+    timeout-minutes: 150
     permissions:
       contents: write # the version tag step (REL-AUTOTAG)
       id-token: write
@@ -1888,9 +1888,11 @@ jobs:
           echo "Tagged ${GITHUB_SHA::12} ${tag}." >> "$GITHUB_STEP_SUMMARY"
       # Last, whatever happened: one Slack message to #deploys with the release's result (see the header: Release
       # notices to Slack). Never for a dry run, prod (the job's own rule) or a run the order check skipped. Fail-open by
-      # design: continue-on-error on each of these three steps and short limits, so a Slack or GitHub hiccup never fails
+      # design: continue-on-error on each of these five steps and short limits, so a Slack or GitHub hiccup never fails
       # or slows a release (FAIL_OPEN in scripts/test_notify_release.py). The steps are release-notify.yml's notify
-      # job's (scripts/test_notify_release.py), with notify- ids.
+      # job's (scripts/test_notify_release.py). Before the notice, the growth guard (T411): the stages over the budget in
+      # the caller's .github/stage-budgets.yaml, one more line of the notice. A caller without that file has no such
+      # line, and the notice does not wait on the guard's result.
       - name: This workflow's own commit (the notifier is read at it)
         id: notify-sha
         if: ${{ always() && !inputs.dry-run && needs.prepare.outputs.skip != 'true' }}
@@ -1903,7 +1905,7 @@ jobs:
           else
             echo "::warning::job.workflow_sha is '${WORKFLOW_SHA}', not a commit SHA: no release notice is posted; the release is not affected."
           fi
-      - name: OnePeek/.github at that commit (scripts/notify_release.py only)
+      - name: OnePeek/.github at that commit (the notifier and the growth guard only)
         id: notify-shared
         if: ${{ always() && steps.notify-sha.outputs.ok == 'true' }}
         continue-on-error: true
@@ -1913,9 +1915,31 @@ jobs:
           repository: OnePeek/.github
           ref: ${{ job.workflow_sha }}
           path: _gh
-          sparse-checkout: scripts/notify_release.py
+          sparse-checkout: |
+            scripts/notify_release.py
+            scripts/stage_budget.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: The caller's stage budgets (.github/stage-budgets.yaml only)
+        id: budget-file
+        if: ${{ always() && steps.notify-shared.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: _caller
+          sparse-checkout: .github/stage-budgets.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Growth guard. Stages over their time budget (a warning, never a failure)
+        id: budget
+        if: ${{ always() && steps.budget-file.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          BUDGETS: _caller/.github/stage-budgets.yaml
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I _gh/scripts/stage_budget.py
       - name: One release notice to Slack #deploys (never fails the release)
         if: ${{ always() && steps.notify-shared.outcome == 'success' }}
         continue-on-error: true
@@ -1934,4 +1958,5 @@ jobs:
           ALERTS_CHANNEL: ${{ inputs.alerts-channel }}
           TAG: ${{ steps.tag.outcome }}
           TAG_NOTE: ${{ steps.tag.outputs.note }}
+          BUDGET_LINE: ${{ steps.budget.outputs.line }}
         run: python3 -I _gh/scripts/notify_release.py
