@@ -587,7 +587,7 @@ esac"""
             out, _, _ = run_step(script, aws, {"IMAGE_REF": REF, "SIGNING_KEY": "k", "DRY_RUN": "true", "GITHUB_RUN_ID": "9", "ALLOW_DROP": "", "VERSION": "",
                                                "ORDERS": '[["api", "worker"]]', "DB_BOOTSTRAP_FINGERPRINT": value})  # fmt: skip
             self.assertEqual(out.returncode, 0, out.stderr)
-            for line in out.stdout.strip().splitlines()[-2:]:
+            for line in [line for line in out.stdout.splitlines() if line][-2:]:
                 want = {"commit": COMMIT, "release-run": "9", **({"db-bootstrap-fingerprint": value} if value else {})}
                 self.assertEqual({t["key"]: t["value"] for t in json.loads(line)["tags"]}, want)
 
