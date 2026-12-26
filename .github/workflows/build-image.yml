@@ -196,12 +196,22 @@ jobs:
         run: |
           args=(--platform linux/arm64 --provenance=false --load --tag "${LOCAL}"
             --label "org.opencontainers.image.revision=${COMMIT}" --label "info.onepeek.tree=${TREE}")
-          # The registry layer cache only with the build role (push: true); without it the build starts cold. Its
-          # ':buildcache' tag is the one mutable tag, written best effort (release-ecs.yml's rule).
+          # The registry layer cache only with the build role (push: true); without it the build starts cold. It is
+          # <name>/buildcache-<owner>:<image>, apart from the images, one repository per app repo that builds images
+          # (onepeek-infra modules/aws/ecr build_caches). Best effort: no cache yet, or one that cannot be written, never
+          # fails the build. An image of neither owner has no cache repository and starts cold.
           if [ -n "${REGISTRY}" ]; then
-            repo="${REGISTRY}/${NAME}/${IMAGE}"
-            args+=(--cache-from "type=registry,ref=${repo}:buildcache"
-              --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true")
+            case "${IMAGE}" in
+              backend | sandbox) owner=backend ;;
+              web) owner=web ;;
+              *) owner="" ;;
+            esac
+            if [ -n "${owner}" ]; then
+              cache="type=registry,ref=${REGISTRY}/${NAME}/buildcache-${owner}:${IMAGE}"
+              args+=(--cache-from "${cache}" --cache-to "${cache},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true")
+            else
+              echo "::notice::${IMAGE} has no build cache repository: it is built without a layer cache."
+            fi
           fi
           # Baked into the image, never a start-up variable (aws-stack §16 "Image commit"): the backend's
           # ONEPEEK_COMMIT, VERSION and REVISION; the web image's RELEASE (its WEB_RELEASE), which names its assets

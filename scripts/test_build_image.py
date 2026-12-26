@@ -154,6 +154,56 @@ class Safety(unittest.TestCase):
         self.assertEqual(images, {"sandbox"})
 
 
+class LayerCache(unittest.TestCase):
+    """T411/T416: the layer cache lives in <name>/buildcache-<owner>:<image> (onepeek-infra modules/aws/ecr build_caches),
+    never in the image repository. Runs the real build step with a stub docker."""
+    REGISTRY = "111111111111.dkr.ecr.ap-south-1.amazonaws.com"
+
+    def build(self, image: str, registry: str = REGISTRY) -> tuple[subprocess.CompletedProcess, list[str]]:
+        script = STEPS[named("Build for ARM64")]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, calls = pathlib.Path(tmp, "docker"), pathlib.Path(tmp, "calls")
+            stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{calls}"\n', encoding="utf-8")
+            stub.chmod(0o755)
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "IMAGE": image, "CONTEXT": ".", "LOCAL": "l:t", "TREE": "a" * 40,
+                   "COMMIT": "b" * 40, "SHORT": "sha-" + "b" * 12, "REGISTRY": registry, "NAME": "onepeek-preprod", "NPM_TOKEN": ""}
+            proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                  env=env, capture_output=True, text=True)
+            return proc, calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+
+    @staticmethod
+    def flag(calls: list[str], name: str) -> list[str]:
+        return [value for key, value in zip(calls, calls[1:]) if key == name]
+
+    def test_each_image_uses_its_owners_cache_repository(self):
+        for image, owner in (("backend", "backend"), ("sandbox", "backend"), ("web", "web")):
+            proc, calls = self.build(image)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            ref = f"type=registry,ref={self.REGISTRY}/onepeek-preprod/buildcache-{owner}:{image}"
+            self.assertEqual(self.flag(calls, "--cache-from"), [ref])
+            self.assertEqual(self.flag(calls, "--cache-to"),
+                             [ref + ",mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"])   # best effort
+            self.assertNotIn("::notice::", proc.stdout)
+
+    def test_an_image_of_no_owner_builds_without_a_cache_and_says_so(self):
+        for image in ("web-server", "gateway"):
+            proc, calls = self.build(image)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls[:2], ["buildx", "build"])
+            self.assertNotIn("cache", " ".join(calls))
+            self.assertIn(f"::notice::{image} has no build cache repository", proc.stdout)
+
+    def test_no_cache_without_the_build_role(self):
+        proc, calls = self.build("backend", registry="")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls[:2], ["buildx", "build"])
+        self.assertNotIn("cache", " ".join(calls))
+
+    def test_no_workflow_uses_an_image_repositorys_own_cache_tag(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r":buildcache\b", path.name)
+
+
 class ResultStep(unittest.TestCase):
     """T403: run the real 'Result (verify the pushed signature)' script the way GitHub does (bash -eo pipefail), with a
     stub cosign, for a fresh push (FOUND empty), a reused tree (FOUND set) and no push."""

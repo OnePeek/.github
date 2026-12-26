@@ -569,13 +569,14 @@ jobs:
             exit 1
           else
             # The version is metadata only, as SemVer build metadata on the commit: <version>+sha-<12> (playbook §5.2).
-            # ':buildcache' cannot be written twice in an immutable repository: read always, written best effort.
+            # The layer cache is the backend's own cache repository (build-image.yml's rule), written best effort.
+            cache="type=registry,ref=${registry}/${NAME}/buildcache-backend:${IMAGE}"
             # shellcheck disable=SC2086  # SANDBOX_BUILD is a list of words
             docker buildx build \
               --label "org.opencontainers.image.version=${VERSION}+${COMMIT}" --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
               --label "info.onepeek.tree=${KEY}" \
-              --cache-from "type=registry,ref=${repo}:buildcache" \
-              --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
+              --cache-from "${cache}" \
+              --cache-to "${cache},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
               --tag "${repo}:${COMMIT}" --metadata-file "${RUNNER_TEMP}/meta.json" --push ${SANDBOX_BUILD}
             digest=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['containerimage.digest'])" "${RUNNER_TEMP}/meta.json")
             echo "built=true" >> "$GITHUB_OUTPUT"
