@@ -68,6 +68,10 @@ env:
   LOCK_MIGRATE_WAIT_SECONDS: "900" # a migrate task gets 15 minutes to stop (the migrate step's own limit)
   LOCK_REMINT_SECONDS: "3000" # a new App token and role session every 50 minutes inside a wait (both last 1 hour)
   LOCK_POLL_SECONDS: "30" # polling every 30 s
+  # AWS's own retries of a throttled or failed call, as onepeek-infra's release sets them: at most 71 s of waiting per call
+  # (3 s with the default 3 attempts), inside the caps above; a refusal (403, 409, 412) is an answer, never tried again.
+  AWS_RETRY_MODE: standard
+  AWS_MAX_ATTEMPTS: "8"
 
 jobs:
   lock:

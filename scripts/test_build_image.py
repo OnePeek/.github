@@ -120,6 +120,14 @@ class Identity(unittest.TestCase):
         self.assertEqual((trivy["severity"], trivy["exit-code"]), ("CRITICAL", "1"))
         self.assertEqual(trivy["image-ref"], "${{ steps.id.outputs.local }}")
         self.assertEqual(trivy["trivyignores"], "${{ steps.waiver.outputs.file }}")
+        self.assertEqual(trivy["ignore-unfixed"], False)
+
+    def test_trivys_cache_outlives_the_push_steps_clean(self):
+        # T411: actions/cache inside trivy-action saves this folder at the job's end, after the push step's `git clean`.
+        trivy = STEPS[uses("aquasecurity/trivy-action")]["with"]
+        self.assertEqual(trivy["cache-dir"], "${{ runner.temp }}/trivy-cache", "one fixed path: it is part of the cache's version")
+        self.assertNotIn("cache", trivy, "the action's own cache stays on")
+        self.assertFalse([s.get("name") for s in STEPS if "trivy-cache" in s.get("run", "")], "nothing removes it")
 
 
 class Safety(unittest.TestCase):
@@ -215,6 +223,7 @@ class TagLast(unittest.TestCase):
     def run_step(self, name: str, env: dict, docker: str = "", identity: str = "", files: dict | None = None):
         with tempfile.TemporaryDirectory() as tmp:
             temp = pathlib.Path(tmp)
+            docker = 'if [ "$1" = login ]; then cat > /dev/null; fi\n' + docker   # reads the password, or the pipe breaks now and then
             for stub, body in (("docker", docker), ("aws", 'case "$*" in *get-caller-identity*) echo 111111111111;; *) echo pw;; esac')):
                 (temp / stub).write_text(f'#!/bin/bash\necho "{stub} $*" >> "{tmp}/calls"\n{body}\n', encoding="utf-8")
                 (temp / stub).chmod(0o755)
@@ -293,13 +302,17 @@ class TagLast(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotIn("found=", out)
 
-    def test_a_found_image_is_pulled_and_saved_too(self):
-        pull = STEPS[named("Pull the found image")]
-        self.assertEqual(pull["if"], "${{ inputs.save && inputs.push && steps.ecr.outputs.found != '' }}")
+    def test_the_saved_image_is_the_one_whose_digest_is_output(self):
+        # A found image, or the image of the run that won the tag, replaces the local one before the save.
+        pull = STEPS[named("Pull the image")]
+        self.assertEqual(pull["if"], "${{ inputs.save && inputs.push && (steps.ecr.outputs.found != '' || steps.tag.outputs.tagged == 'other') }}")
+        self.assertEqual(pull["env"]["REF"], STEPS[index(lambda s: s.get("id") == "done")]["env"]["REF"])
+        self.assertLess(named("Tag it tree-"), named("Pull the image"), "only the tag step knows who won")
         save, upload = named("Save the built image"), index(lambda s: (s.get("with") or {}).get("name") == "image-${{ inputs.image }}")
         self.assertEqual((STEPS[save]["if"], STEPS[upload]["if"]), ("${{ inputs.save }}", "${{ inputs.save }}"))
-        self.assertLess(named("Pull the found image"), save)
-        proc, calls, _ = self.run_step("Pull the found image", {"LOCAL": "onepeek-build/backend:tree-x", "REF": f"{self.REF}@{self.DIGEST}"})
+        self.assertLess(named("Pull the image"), save)
+        self.assertLess(save, upload)
+        proc, calls, _ = self.run_step("Pull the image", {"LOCAL": "onepeek-build/backend:tree-x", "REF": f"{self.REF}@{self.DIGEST}"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(calls.splitlines(), [f"docker pull --quiet --platform linux/arm64 {self.REF}@{self.DIGEST}",
                                               f"docker tag {self.REF}@{self.DIGEST} onepeek-build/backend:tree-x"])
@@ -315,19 +328,29 @@ class TagLast(unittest.TestCase):
         self.assertIn("rm -rf _gh", STEPS[move]["run"])
         self.assertEqual(STEPS[named("OnePeek/.github at")]["with"]["ref"], "${{ job.workflow_sha }}")
 
+    def test_a_workflow_commit_that_is_not_40_hex_stops_before_the_checkout(self):
+        # An empty ref would silently check out the default branch's image_identity.py.
+        at = named("This workflow's own commit")
+        self.assertLess(at, named("OnePeek/.github at"))
+        self.assertEqual((STEPS[at]["if"], STEPS[at]["env"]), ("${{ inputs.push }}", {"WORKFLOW_SHA": "${{ job.workflow_sha }}"}))
+        for sha, code in (("a" * 40, 0), ("", 1), ("a" * 39, 1), ("a" * 41, 1), ("A" * 40, 1), ("dev", 1)):
+            proc, _, _ = self.run_step("This workflow's own commit", {"WORKFLOW_SHA": sha})
+            self.assertEqual(proc.returncode, code, sha)
+            self.assertEqual(f"::error::job.workflow_sha is '{sha}', not a 40-character commit SHA" in proc.stdout, code == 1, sha)
+
 
 class ResultStep(unittest.TestCase):
     """T403: run the real 'Result (verify the pushed signature)' script the way GitHub does (bash -eo pipefail), with a
     stub cosign, for a fresh push (FOUND empty), a reused tree (FOUND set) and no push."""
 
-    def run_step(self, pushed: str, found: str) -> tuple[subprocess.CompletedProcess, str]:
+    def run_step(self, pushed: str, found: str, tagged: str = "") -> tuple[subprocess.CompletedProcess, str]:
         script = STEPS[named("Result (verify the pushed signature)")]["run"]
         with tempfile.TemporaryDirectory() as tmp:
             stub = pathlib.Path(tmp, "cosign")
             stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             stub.chmod(0o755)
             out, summary = pathlib.Path(tmp, "out"), pathlib.Path(tmp, "summary")
-            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "PUSHED": pushed, "FOUND": found,
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "PUSHED": pushed, "FOUND": found, "TAGGED": tagged, "TAG": "tree-x",
                    "REF": "r.example/web@sha256:abc", "DIGEST": "sha256:abc", "LOCAL": "web:local",
                    "SIGNING_KEY": "awskms:///alias/k", "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)}
             proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
@@ -335,11 +358,29 @@ class ResultStep(unittest.TestCase):
             return proc, out.read_text(encoding="utf-8") if out.exists() else ""
 
     def test_a_fresh_push_passes(self):
-        proc, out = self.run_step("true", "")
+        for tagged in ("put", "keep"):
+            proc, out = self.run_step("true", "", tagged)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("pushed=true", out)
+            self.assertIn("signed and verified.", proc.stdout)
+            self.assertNotIn("reused", proc.stdout)
+
+    def test_an_unusable_tag_left_in_place_is_not_called_pushed(self):
+        # `pushed` means: at tree-<tree>, signed. The image itself is in ECR, so its digest and ref are still given.
+        proc, out = self.run_step("true", "", "none")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out.splitlines(), ["image-ref=r.example/web@sha256:abc", "digest=sha256:abc", "pushed=false"])
+        self.assertIn("tree-x stays on an unusable image", proc.stdout)
+
+    def test_a_lost_race_says_whose_image_it_is(self):
+        proc, out = self.run_step("true", "", "other")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("pushed=true", out)
-        self.assertIn("signed and verified.", proc.stdout)
-        self.assertNotIn("reused", proc.stdout)
+        self.assertIn("another run tagged this tree first", proc.stdout)
+
+    def test_the_tag_steps_answer_reaches_the_result(self):
+        env = STEPS[named("Result (verify the pushed signature)")]["env"]
+        self.assertEqual((env["TAGGED"], env["TAG"]), ("${{ steps.tag.outputs.tagged }}", "${{ steps.id.outputs.tag }}"))
 
     def test_a_reused_tree_says_so(self):
         proc, _ = self.run_step("true", "true")
