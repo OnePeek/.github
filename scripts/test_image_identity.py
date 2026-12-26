@@ -228,6 +228,7 @@ class TagTree(unittest.TestCase):
         self.assertEqual(reg.tags, {self.TAG: OTHER_DIGEST})
         self.assertIn("::notice::", said)
         self.assertIn("signature does not verify", said)
+        self.assertIn("no tree- tag names it, so a release of this tree builds again", said)
 
     def test_a_put_that_fails_for_another_reason_fails(self):
         reg = FakeRegistry()
