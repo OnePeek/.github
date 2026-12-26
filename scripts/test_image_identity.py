@@ -174,6 +174,72 @@ class Promote(unittest.TestCase):
                 self.promote(FakeRegistry(), digest)
 
 
+class TagTree(unittest.TestCase):
+    """build-image.yml's last step (T411): tree-<tree> goes on a pushed, signed digest, or another image is used."""
+    TAG = "tree-" + TREE
+
+    def tag(self, reg):
+        with redirect_stdout(io.StringIO()) as out:
+            return ii.tag_tree(reg, DIGEST, TREE, KEY), out.getvalue()
+
+    def test_a_signed_image_gets_the_tag(self):
+        reg = FakeRegistry()
+        out, said = self.tag(reg)
+        self.assertEqual((out["digest"], out["image-ref"], out["tagged"]), (DIGEST, reg.ref(DIGEST), "put"))
+        self.assertEqual(reg.puts, [(DIGEST, self.TAG)])
+        self.assertEqual(said, "")
+        self.assertEqual(ii.lookup(reg, TREE, KEY, "sha-x")["found"], "true")
+
+    def test_an_image_that_died_before_the_tag_is_never_found(self):
+        # Pushed and unsigned, or signed and untagged: no tree- tag, so the release builds.
+        for reg in (FakeRegistry(bad={DIGEST}), FakeRegistry()):
+            self.assertEqual(ii.lookup(reg, TREE, KEY, "sha-x")["found"], "false")
+
+    def test_an_unsigned_image_or_one_of_another_tree_is_never_tagged(self):
+        for reg in (FakeRegistry(bad={DIGEST}), FakeRegistry(labels={DIGEST: {**LABELS, ii.TREE_LABEL: OTHER_TREE}})):
+            with self.assertRaises(ii.Refused):
+                self.tag(reg)
+            self.assertEqual(reg.puts, [])
+
+    def test_a_re_run_on_the_same_digest_keeps_the_tag(self):
+        reg = FakeRegistry(tags={self.TAG: DIGEST})
+        self.assertEqual((self.tag(reg)[0]["tagged"], reg.puts), ("keep", []))
+
+    def test_another_runs_verified_image_is_used(self):
+        both = {DIGEST: LABELS, OTHER_DIGEST: {**LABELS, ii.REVISION_LABEL: "9" * 40}}
+        early = FakeRegistry(tags={self.TAG: OTHER_DIGEST}, labels=both)
+        late = FakeRegistry(labels=both)   # the other run tags between our read and our put
+
+        def lost(digest, tag):
+            late.tags[tag] = OTHER_DIGEST
+            raise subprocess.CalledProcessError(254, "aws ecr put-image", stderr="ImageTagAlreadyExistsException")
+        late.put_tag = lost
+        for reg in (early, late):
+            out, said = self.tag(reg)
+            self.assertEqual((out["digest"], out["image-ref"], out["tagged"], out["commit"]),
+                             (OTHER_DIGEST, reg.ref(OTHER_DIGEST), "other", "sha-" + "9" * 12))
+            self.assertIn("::notice::", said)
+            self.assertEqual(reg.puts, [])
+
+    def test_an_old_image_that_does_not_verify_keeps_its_tag_and_ours_is_used(self):
+        reg = FakeRegistry(tags={self.TAG: OTHER_DIGEST}, bad={OTHER_DIGEST})
+        out, said = self.tag(reg)
+        self.assertEqual((out["digest"], out["tagged"], reg.puts), (DIGEST, "none", []))
+        self.assertEqual(reg.tags, {self.TAG: OTHER_DIGEST})
+        self.assertIn("::notice::", said)
+        self.assertIn("signature does not verify", said)
+
+    def test_a_put_that_fails_for_another_reason_fails(self):
+        reg = FakeRegistry()
+
+        def denied(digest, tag):
+            raise subprocess.CalledProcessError(254, "aws ecr put-image", stderr="AccessDeniedException")
+        reg.put_tag = denied
+        with mock.patch.object(ii.sys, "stderr", io.StringIO()) as err, self.assertRaises(subprocess.CalledProcessError):
+            self.tag(reg)
+        self.assertIn("AccessDeniedException", err.getvalue())
+
+
 class Recorded(unittest.TestCase):
     def test_the_recorded_release_is_read_back_signature_verified(self):
         reg = FakeRegistry(ssm={"digest": DIGEST, "commit": "sha-" + "c" * 12})
@@ -200,6 +266,13 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("found=true\n", written)
         self.assertIn("digest=%s\n" % DIGEST, written)
+
+    def test_tag_writes_the_image_to_use(self):
+        code, written, _ = self.main(["tag", "--name", "n", "--image", "backend", "--key", KEY, "--tree", TREE,
+                                      "--digest", DIGEST], FakeRegistry())
+        self.assertEqual(code, 0)
+        self.assertIn("digest=%s\n" % DIGEST, written)
+        self.assertIn("tagged=put\n", written)
 
     def test_a_refused_promote_exits_1_with_the_reason_and_no_outputs(self):
         reg = FakeRegistry(labels={DIGEST: {**LABELS, ii.TREE_LABEL: OTHER_TREE}})
