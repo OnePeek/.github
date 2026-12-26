@@ -248,7 +248,7 @@ jobs:
           fi
       - name: The agents' GitHub App token (Actions and Contents read), to see whether another repo's lock holder has finished and read the release order
         id: app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.AGENTS_APP_CLIENT_ID }}
           private-key: ${{ secrets.AGENTS_APP_PRIVATE_KEY }}
@@ -256,7 +256,7 @@ jobs:
           repositories: backend-service,onepeek-web,onepeek-infra,mcp-athena # the repos that take the lock (playbook §5.4)
           permission-actions: read
           permission-contents: read # the release order's reads (playbook §5.4a "The run's GitHub reads")
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
@@ -277,7 +277,7 @@ jobs:
           role-to-assume: ${{ inputs.role-to-assume }}
       # The take may have waited up to the cap (120 minutes) and renewed its session only inside its own shell, so every
       # later step gets a fresh role session (playbook §5.4a "Waits that fit the runners" rule 4).
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
@@ -378,7 +378,7 @@ jobs:
       # promotes that digest, with no build, scan, SBOM or test here. Not found or not verified: the build job runs
       # build-image.yml (today's build path, about 5 minutes more), never a silent skip. The logic is
       # scripts/image_identity.py of OnePeek/.github, read at this workflow's own commit.
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         if: ${{ steps.order.outputs.skip != 'true' }}
         timeout-minutes: 2
         with:
@@ -442,7 +442,7 @@ jobs:
       contents: read
       id-token: write
       packages: read # web only: @onepeek/* in the build (build-image.yml's build-web job)
-    uses: OnePeek/.github/.github/workflows/build-image.yml@a03ba7c1f9e2a91b9b918ead52f55966bc25fc18 # v1.35.13
+    uses: OnePeek/.github/.github/workflows/build-image.yml@e36b9d97df090d05c5acd2940ff24c2fc1a8c6e4 # v1.35.14
     with:
       runner: ${{ inputs.runner }}
       image: ${{ inputs.image }}
@@ -488,12 +488,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: ${{ github.event.repository.name }}-extra-${{ github.run_id }}
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v2.6.5
       - name: OnePeek/.github at this workflow's commit (scripts/image_identity.py only)
@@ -778,12 +778,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: ${{ github.event.repository.name }}-${{ github.run_id }}
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v2.6.5
       - name: OnePeek/.github at this workflow's commit (the release lock, scripts/image_identity.py and the notifier)
@@ -1122,7 +1122,7 @@ jobs:
         # expired credentials would read as "describe-services unreadable" and fail a healthy rollout. Same role, via OIDC.
         # Right before the record, so the record stays right before the rollout.
         timeout-minutes: 2
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
@@ -1298,7 +1298,7 @@ jobs:
         # when either step or the watch (20, T411) runs.
         timeout-minutes: 2
         if: ${{ inputs.image == 'backend' || (!inputs.dry-run && contains(inputs.extra-images, 'sandbox')) || (!inputs.dry-run && inputs.finish-when == 'healthy') }}
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
@@ -1565,7 +1565,7 @@ jobs:
           fi
       - id: creds
         if: ${{ env.VERIFY_RUNS == 'true' }}
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
@@ -1755,7 +1755,7 @@ jobs:
         # it runs exactly when the rollback runs, and if it fails the rollback still runs on the first session.
         if: ${{ !cancelled() && env.VERIFY_RUNS == 'true' && steps.guard.outcome == 'success' && steps.creds.outcome == 'success' && steps.watch.outcome != 'success' }}
         timeout-minutes: 2
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
@@ -1875,7 +1875,7 @@ jobs:
           id=$(gh api "repos/${GITHUB_REPOSITORY}/deployments" --input deployment.json --jq .id)
           gh api "repos/${GITHUB_REPOSITORY}/deployments/${id}/statuses" --input status.json >/dev/null
       - if: ${{ always() }}
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
@@ -1909,7 +1909,7 @@ jobs:
         timeout-minutes: 1
         with:
           package_json_file: clients/typescript/package.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ success() && !inputs.dry-run && inputs.image == 'backend' && steps.watch.outcome == 'success' && steps.rollback.outcome != 'success' }}
         timeout-minutes: 2
         with:

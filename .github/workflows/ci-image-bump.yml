@@ -201,7 +201,7 @@ jobs:
       - name: The CI bump App's token (this repo only; contents, pull requests and workflows write)
         id: app
         if: ${{ steps.has-app.outputs.app == 'true' }}
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.CI_BUMP_APP_ID }}
           private-key: ${{ secrets.CI_BUMP_APP_PRIVATE_KEY }}
