@@ -182,6 +182,10 @@ esac"""
         self.assertIn(f"org.opencontainers.image.version=1.2.3+{COMMIT}", builds[0])
         self.assertIn(f"--label info.onepeek.tree={SANDBOX_KEY} ", builds[0])
         self.assertIn(" --platform linux/arm64 --provenance=false ", builds[0])
+        # The layer cache is the backend's own repository, tag sandbox (T416), written best effort.
+        cache = "type=registry,ref=111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/buildcache-backend:sandbox"
+        self.assertEqual(re.findall(r"--cache-from (\S+)", builds[0]), [cache])
+        self.assertEqual(re.findall(r"--cache-to (\S+)", builds[0]), [cache + ",mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"])
         self.assertIn("digest=sha256:" + "b" * 64, output)
         self.assertIn("built=true", output)
 

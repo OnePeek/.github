@@ -69,19 +69,21 @@ class Inputs(unittest.TestCase):
 class Order(unittest.TestCase):
     def test_build_scan_smoke_then_push_sign_verify(self):
         build, trivy = named("Build for ARM64"), uses("aquasecurity/trivy-action")
-        smoke, push = named("Boot the built image"), named("Push tree-")
+        smoke, push = named("Boot the built image"), named("Push the image by digest")
         sign, done = named("sign and attest"), index(lambda s: s.get("id") == "done")
         self.assertLess(build, trivy)
         self.assertLess(trivy, smoke)
         self.assertLess(smoke, push, "nothing unproven is pushed")
         self.assertLess(push, sign)
-        self.assertLess(sign, done)
+        tag = named("Tag it tree-")
+        self.assertLess(sign, tag, "the tree- tag comes last: a run that dies earlier leaves nothing a release finds")
+        self.assertLess(tag, done)
 
     def test_push_sign_and_aws_only_with_push(self):
-        for i in (uses("aws-actions/configure-aws-credentials"), named("The tree's image in ECR"), named("Push tree-"),
-                  uses("sigstore/cosign-installer")):
+        for i in (uses("aws-actions/configure-aws-credentials"), named("OnePeek/.github at"), named("image_identity.py out of"),
+                  named("The tree's image in ECR"), uses("sigstore/cosign-installer")):
             self.assertTrue(str(STEPS[i]["if"]).startswith("${{ inputs.push"), STEPS[i])
-        for i in (named("Install syft"), named("sign and attest")):
+        for i in (named("Push the image by digest"), named("Install syft"), named("sign and attest"), named("Tag it tree-")):
             self.assertEqual(STEPS[i]["if"], "${{ inputs.push && steps.ecr.outputs.found == '' }}")
 
     def test_a_tree_already_pushed_is_not_rebuilt(self):
@@ -152,6 +154,166 @@ class Safety(unittest.TestCase):
         self.assertEqual([r.count("docker buildx build") for r in extra if "docker buildx build" in r], [1])
         images = {s["env"]["IMAGE"] for s in release["jobs"]["build-extra"]["steps"] if "IMAGE" in (s.get("env") or {})}
         self.assertEqual(images, {"sandbox"})
+
+
+class LayerCache(unittest.TestCase):
+    """T411/T416: the layer cache lives in <name>/buildcache-<owner>:<image> (onepeek-infra modules/aws/ecr build_caches),
+    never in the image repository. Runs the real build step with a stub docker."""
+    REGISTRY = "111111111111.dkr.ecr.ap-south-1.amazonaws.com"
+
+    def build(self, image: str, registry: str = REGISTRY) -> tuple[subprocess.CompletedProcess, list[str]]:
+        script = STEPS[named("Build for ARM64")]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, calls = pathlib.Path(tmp, "docker"), pathlib.Path(tmp, "calls")
+            stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{calls}"\n', encoding="utf-8")
+            stub.chmod(0o755)
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "IMAGE": image, "CONTEXT": ".", "LOCAL": "l:t", "TREE": "a" * 40,
+                   "COMMIT": "b" * 40, "SHORT": "sha-" + "b" * 12, "REGISTRY": registry, "RUNNER_TEMP": tmp, "NAME": "onepeek-preprod", "NPM_TOKEN": ""}
+            proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                  env=env, capture_output=True, text=True)
+            return proc, calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+
+    @staticmethod
+    def flag(calls: list[str], name: str) -> list[str]:
+        return [value for key, value in zip(calls, calls[1:]) if key == name]
+
+    def test_each_image_uses_its_owners_cache_repository(self):
+        for image, owner in (("backend", "backend"), ("sandbox", "backend"), ("web", "web")):
+            proc, calls = self.build(image)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            ref = f"type=registry,ref={self.REGISTRY}/onepeek-preprod/buildcache-{owner}:{image}"
+            self.assertEqual(self.flag(calls, "--cache-from"), [ref])
+            self.assertEqual(self.flag(calls, "--cache-to"),
+                             [ref + ",mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true"])   # best effort
+            self.assertNotIn("::notice::", proc.stdout)
+
+    def test_an_image_of_no_owner_builds_without_a_cache_and_says_so(self):
+        for image in ("web-server", "gateway"):
+            proc, calls = self.build(image)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls[:2], ["buildx", "build"])
+            self.assertNotIn("cache", " ".join(calls))
+            self.assertIn(f"::notice::{image} has no build cache repository", proc.stdout)
+
+    def test_no_cache_without_the_build_role(self):
+        proc, calls = self.build("backend", registry="")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls[:2], ["buildx", "build"])
+        self.assertNotIn("cache", " ".join(calls))
+
+    def test_no_workflow_uses_an_image_repositorys_own_cache_tag(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r":buildcache\b", path.name)
+
+
+class TagLast(unittest.TestCase):
+    """T411: the image is pushed by digest, and tree-<tree> goes on it only once it is signed, attested and verified. The
+    real scripts run with stubs of docker and image_identity.py (its own rules: test_image_identity.py TagTree)."""
+    REF = "111111111111.dkr.ecr.ap-south-1.amazonaws.com/onepeek-preprod/backend"
+    DIGEST, CONFIG = "sha256:" + "d" * 64, "sha256:" + "c" * 64
+
+    def run_step(self, name: str, env: dict, docker: str = "", identity: str = "", files: dict | None = None):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp = pathlib.Path(tmp)
+            for stub, body in (("docker", docker), ("aws", 'case "$*" in *get-caller-identity*) echo 111111111111;; *) echo pw;; esac')):
+                (temp / stub).write_text(f'#!/bin/bash\necho "{stub} $*" >> "{tmp}/calls"\n{body}\n', encoding="utf-8")
+                (temp / stub).chmod(0o755)
+            (temp / "image_identity.py").write_text(identity, encoding="utf-8")
+            for file, text in (files or {}).items():
+                (temp / file).write_text(text, encoding="utf-8")
+            out, work = temp / "out", temp / "work"   # its own checkout: the push step cleans the workspace
+            git = ["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"]
+            work.mkdir()
+            (work / "app.py").write_text("1\n", encoding="utf-8")
+            for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+                subprocess.run([*git, *args], check=True, capture_output=True)
+            (work / "app.py").write_text("changed by a smoke script\n", encoding="utf-8")
+            (work / ".cache/trivy").mkdir(parents=True)
+            (work / ".cache/trivy/db").write_text("x", encoding="utf-8")
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(out), "NAME": "onepeek-preprod",
+                   "IMAGE": "backend", "TREE": "a" * 40, "SIGNING_KEY": "awskms:///alias/k", "AWS_REGION": "ap-south-1", **env}
+            proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", STEPS[named(name)]["run"]],
+                                  env=env, capture_output=True, text=True, cwd=work)
+            read = lambda f: (temp / f).read_text(encoding="utf-8") if (temp / f).exists() else ""  # noqa: E731
+            return proc, read("calls"), read("out")
+
+    def push(self, loaded: str, config: str = CONFIG):
+        meta = f'{{"containerimage.digest": "{self.DIGEST}", "containerimage.config.digest": "{config}"}}'
+        docker = f"""case "$1" in image) echo {loaded};; buildx) echo "context: $(ls -A | tr '\\n' ' ')$(cat app.py)" >> "$RUNNER_TEMP/calls"; echo '{meta}' > "$RUNNER_TEMP/push.json";; esac"""
+        return self.run_step("Push the image by digest", {"LOCAL": "l:t", "CONTEXT": ".", "REGISTRY": self.REF.split("/")[0]},
+                             docker, files={"build-args": "--platform\0linux/arm64\0--label\0a=b c\0"})
+
+    def test_the_scanned_image_is_pushed_without_any_tag(self):
+        for loaded in (self.CONFIG, self.DIGEST):   # the image id is the config digest, or the manifest's with containerd's store
+            proc, calls, out = self.push(loaded)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn(f"docker buildx build --platform linux/arm64 --label a=b c --output type=image,name={self.REF},push-by-digest=true,name-canonical=true,push=true", calls)
+            self.assertNotRegex(calls, r"--tag|docker tag|docker push|--cache")
+            self.assertEqual(out.split(), [f"digest={self.DIGEST}", f"ref={self.REF}@{self.DIGEST}"])
+
+    def test_the_push_builds_from_the_clean_checkout(self):
+        # Trivy leaves .cache/trivy in the workspace, which web's Dockerfile copies whole: another context, another image.
+        self.assertIn("context: .git app.py 1\n", self.push(self.CONFIG)[1])
+
+    def test_an_image_other_than_the_scanned_one_stops_unsigned(self):
+        proc, _, out = self.push("sha256:" + "9" * 64)
+        self.assertEqual((proc.returncode, out), (1, ""))
+        self.assertIn("is not the image that was scanned", proc.stdout)
+
+    def test_the_push_repeats_the_builds_own_arguments(self):
+        run = STEPS[named("Build for ARM64")]["run"]
+        self.assertIn("""printf '%s\\0' "${args[@]}" > "${RUNNER_TEMP}/build-args\"""", run)
+        self.assertLess(run.index("--secret"), run.index("build-args"))
+        self.assertLess(run.index("build-args"), run.index("--load"), "--load, --tag and the cache are the first build's only")
+        self.assertEqual(STEPS[named("Push the image by digest")]["env"]["NPM_TOKEN"], STEPS[named("Build for ARM64")]["env"]["NPM_TOKEN"])
+
+    def test_only_the_last_step_tags(self):
+        self.assertEqual([i for i, s in enumerate(STEPS) if "image_identity.py\" tag" in str(s.get("run"))], [named("Tag it tree-")])
+        self.assertFalse([s["name"] for s in STEPS if re.search(r"docker push|put-image", re.sub(r"#.*", "", s.get("run", "")))])
+
+    def lookup(self, answer: str, code: int = 0):
+        return self.run_step("The tree's image in ECR", {}, identity=f"import sys\nprint({answer!r})\nsys.exit({code})\n")
+
+    def test_a_verified_image_is_found(self):
+        proc, _, out = self.lookup(f"registry=r\nfound=true\ndigest={self.DIGEST}\nimage-ref={self.REF}@{self.DIGEST}\nreason=")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"found={self.DIGEST}\n", out)
+        self.assertIn(f"image-ref={self.REF}@{self.DIGEST}\n", out)
+
+    def test_no_image_or_one_that_does_not_verify_is_built(self):
+        proc, _, out = self.lookup("found=false\nreason=no image tree-x in ECR")
+        self.assertEqual((proc.returncode, out), (0, f"registry={self.REF.split('/')[0]}\n"))
+        proc, _, out = self.lookup("found=false\nreason=tree-x (sha256:1): its signature does not verify")
+        self.assertEqual((proc.returncode, out), (0, f"registry={self.REF.split('/')[0]}\n"))
+        self.assertIn("::notice::", proc.stdout)
+        self.assertIn("does not verify", proc.stdout)
+
+    def test_an_unreadable_registry_stops(self):
+        proc, _, out = self.lookup("", code=1)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("found=", out)
+
+    def test_a_found_image_is_pulled_and_saved_too(self):
+        pull = STEPS[named("Pull the found image")]
+        self.assertEqual(pull["if"], "${{ inputs.save && inputs.push && steps.ecr.outputs.found != '' }}")
+        save, upload = named("Save the built image"), index(lambda s: (s.get("with") or {}).get("name") == "image-${{ inputs.image }}")
+        self.assertEqual((STEPS[save]["if"], STEPS[upload]["if"]), ("${{ inputs.save }}", "${{ inputs.save }}"))
+        self.assertLess(named("Pull the found image"), save)
+        proc, calls, _ = self.run_step("Pull the found image", {"LOCAL": "onepeek-build/backend:tree-x", "REF": f"{self.REF}@{self.DIGEST}"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls.splitlines(), [f"docker pull --quiet --platform linux/arm64 {self.REF}@{self.DIGEST}",
+                                              f"docker tag {self.REF}@{self.DIGEST} onepeek-build/backend:tree-x"])
+
+    def test_the_result_is_the_tagged_or_found_image(self):
+        env = STEPS[index(lambda s: s.get("id") == "done")]["env"]
+        self.assertEqual(env["REF"], "${{ steps.tag.outputs.image-ref || steps.ecr.outputs.image-ref }}")
+        self.assertEqual(env["DIGEST"], "${{ steps.tag.outputs.digest || steps.ecr.outputs.found }}")
+
+    def test_the_shared_script_is_out_of_the_build_context(self):
+        move = named("image_identity.py out of")
+        self.assertLess(move, named("Build for ARM64"))
+        self.assertIn("rm -rf _gh", STEPS[move]["run"])
+        self.assertEqual(STEPS[named("OnePeek/.github at")]["with"]["ref"], "${{ job.workflow_sha }}")
 
 
 class ResultStep(unittest.TestCase):

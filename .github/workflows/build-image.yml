@@ -6,9 +6,14 @@
 #   2. Trivy: a critical finding blocks (DP5), waivers only in the caller's .trivyignore.yaml;
 #   3. the caller's smoke script (`smoke-script`) boots that exact image (IMAGE_REF, IMAGE_TREE and IMAGE_COMMIT in its
 #      environment); a red smoke stops here, so nothing unproven is ever pushed;
-#   4. only with `push: true`: push as <registry>/onepeek-<environment>/<image>:tree-<tree sha> (immutable in ECR; a tree
-#      already there is reused, never rebuilt), Syft SBOM, sign, attest the SBOM and a build record (run_id,
-#      workflow, ref, repository, commit, tree), then verify the signature of the pushed digest.
+#   4. only with `push: true`: push to <registry>/onepeek-<environment>/<image> by digest, with no tag, Syft SBOM, sign,
+#      attest the SBOM and a build record (run_id, workflow, ref, repository, commit, tree), verify the signature and the
+#      labels, and only then tag that digest tree-<tree sha> (T411). So a tree- tag always names a complete image: a run
+#      that dies earlier leaves an untagged image no release finds (ECR's untagged rule expires it).
+# A tree- image already there is reused, never rebuilt, when it verifies as in a release's lookup
+# (scripts/image_identity.py); one that does not is built again and used by its digest, its immutable tag left alone.
+# A caller may boot the image in a later job instead of `smoke-script` (the backend's image-smoke), so after the push and
+# the tag: accepted (T411), because a release pull request passes only on a green run of the same tree, that job included.
 # Until the build role trusted from dev exists (plan T356 S12, an infra apply that waits on a founder release
 # instruction, Q4), callers pass `push: false`: the image is built, scanned and booted, and nothing is pushed or signed.
 # `save: true` uploads the loaded image as artifact `image-<image>` (docker save, one day) for later jobs of the run
@@ -159,24 +164,51 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: ${{ github.event.repository.name }}-build-${{ github.run_id }}
 
-      - name: The tree's image in ECR (an image already pushed for this tree is reused, never rebuilt)
+      - name: OnePeek/.github at this workflow's commit (scripts/image_identity.py only)
+        if: ${{ inputs.push }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OnePeek/.github
+          ref: ${{ job.workflow_sha }}
+          path: _gh
+          sparse-checkout: scripts/image_identity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Move image_identity.py out of the workspace (it is the Docker build context)
+        if: ${{ inputs.push }}
+        run: |
+          mv _gh/scripts/image_identity.py "${RUNNER_TEMP}/image_identity.py"
+          rm -rf _gh
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        if: ${{ inputs.push }}
+        with:
+          cosign-release: v2.6.5
+
+      - name: The tree's image in ECR (signed and labelled with this tree, it is reused, never rebuilt)
         id: ecr
         if: ${{ inputs.push }}
         env:
           IMAGE: ${{ inputs.image }}
-          TAG: ${{ steps.id.outputs.tag }}
+          TREE: ${{ steps.id.outputs.tree }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
         run: |
           registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com"
           echo "registry=${registry}" >> "$GITHUB_OUTPUT"
-          ecr_error=$(mktemp)   # outside the workspace: it is the Docker build context
-          if found=$(aws ecr describe-images --repository-name "${NAME}/${IMAGE}" --image-ids "imageTag=${TAG}" --query 'imageDetails[0].imageDigest' --output text 2>"${ecr_error}"); then
-            echo "Reusing ${IMAGE}:${TAG} (${found}): this tree was built and pushed before."
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"   # cosign reads it too
+          # The release's own lookup. An unreadable answer fails here; it never reads as "not found".
+          answer="${RUNNER_TEMP}/tree-image.txt"
+          GITHUB_OUTPUT="" python3 -I "${RUNNER_TEMP}/image_identity.py" lookup --name "${NAME}" --image "${IMAGE}" \
+            --key "${SIGNING_KEY}" --tree "${TREE}" > "${answer}"
+          if grep -qx 'found=true' "${answer}"; then
+            found=$(sed -n 's/^digest=//p' "${answer}")
+            echo "Reusing ${IMAGE}:tree-${TREE} (${found}): this tree was built, signed and pushed before."
             echo "found=${found}" >> "$GITHUB_OUTPUT"
-          elif ! grep -q ImageNotFoundException "${ecr_error}"; then
-            cat "${ecr_error}" >&2
-            exit 1
+            grep '^image-ref=' "${answer}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${IMAGE} is built: $(sed -n 's/^reason=//p' "${answer}")."
           fi
-          aws ecr get-login-password | docker login --username AWS --password-stdin "${registry}"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: ${{ steps.ecr.outputs.found == '' }}
@@ -194,15 +226,8 @@ jobs:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
           NPM_TOKEN: ${{ inputs.image == 'web' && github.token || '' }} # web only; packages: read on build-web, each package grants this repo Actions read access
         run: |
-          args=(--platform linux/arm64 --provenance=false --load --tag "${LOCAL}"
+          args=(--platform linux/arm64 --provenance=false
             --label "org.opencontainers.image.revision=${COMMIT}" --label "info.onepeek.tree=${TREE}")
-          # The registry layer cache only with the build role (push: true); without it the build starts cold. Its
-          # ':buildcache' tag is the one mutable tag, written best effort (release-ecs.yml's rule).
-          if [ -n "${REGISTRY}" ]; then
-            repo="${REGISTRY}/${NAME}/${IMAGE}"
-            args+=(--cache-from "type=registry,ref=${repo}:buildcache"
-              --cache-to "type=registry,ref=${repo}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true")
-          fi
           # Baked into the image, never a start-up variable (aws-stack §16 "Image commit"): the backend's
           # ONEPEEK_COMMIT, VERSION and REVISION; the web image's RELEASE (its WEB_RELEASE), which names its assets
           # folder. Built once at the merge to dev, they name the dev commit (release CD promotes the same tree).
@@ -212,6 +237,25 @@ jobs:
           esac
           if [ -n "${NPM_TOKEN}" ]; then
             args+=(--secret "id=npm_token,env=NPM_TOKEN")   # a BuildKit secret, never a build argument or layer
+          fi
+          printf '%s\0' "${args[@]}" > "${RUNNER_TEMP}/build-args"   # the push step repeats exactly this build
+          args+=(--load --tag "${LOCAL}")
+          # The registry layer cache only with the build role (push: true); without it the build starts cold. It is
+          # <name>/buildcache-<owner>:<image>, apart from the images, one repository per app repo that builds images
+          # (onepeek-infra modules/aws/ecr build_caches). Best effort: no cache yet, or one that cannot be written, never
+          # fails the build. An image of neither owner has no cache repository and starts cold.
+          if [ -n "${REGISTRY}" ]; then
+            case "${IMAGE}" in
+              backend | sandbox) owner=backend ;;
+              web) owner=web ;;
+              *) owner="" ;;
+            esac
+            if [ -n "${owner}" ]; then
+              cache="type=registry,ref=${REGISTRY}/${NAME}/buildcache-${owner}:${IMAGE}"
+              args+=(--cache-from "${cache}" --cache-to "${cache},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true")
+            else
+              echo "::notice::${IMAGE} has no build cache repository: it is built without a layer cache."
+            fi
           fi
           docker buildx build "${args[@]}" "${CONTEXT}"
 
@@ -246,14 +290,24 @@ jobs:
           SMOKE_TOKEN: ${{ secrets.smoke-token }}
         run: bash "${SMOKE}"
 
+      - name: Pull the found image, so that a later job can boot it like a built one
+        if: ${{ inputs.save && inputs.push && steps.ecr.outputs.found != '' }}
+        timeout-minutes: 10
+        env:
+          LOCAL: ${{ steps.id.outputs.local }}
+          REF: ${{ steps.ecr.outputs.image-ref }}
+        run: |
+          docker pull --quiet --platform linux/arm64 "${REF}"
+          docker tag "${REF}" "${LOCAL}"
+
       - name: Save the built image for later jobs of this run
-        if: ${{ steps.ecr.outputs.found == '' && inputs.save }}
+        if: ${{ inputs.save }}
         env:
           LOCAL: ${{ steps.id.outputs.local }}
           IMAGE: ${{ inputs.image }}
         run: docker save "${LOCAL}" | gzip -1 > "${RUNNER_TEMP}/image-${IMAGE}.tar.gz"
 
-      - if: ${{ steps.ecr.outputs.found == '' && inputs.save }}
+      - if: ${{ inputs.save }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-${{ inputs.image }}
@@ -261,31 +315,36 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-      - name: Push tree-<tree sha> (only after the scan and the smoke)
+      - name: Push the image by digest, no tag yet (only after the scan and the smoke)
         id: push
-        if: ${{ inputs.push }}
+        if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
+        timeout-minutes: 10
         env:
           IMAGE: ${{ inputs.image }}
+          CONTEXT: ${{ inputs.context }}
           LOCAL: ${{ steps.id.outputs.local }}
-          TAG: ${{ steps.id.outputs.tag }}
-          FOUND: ${{ steps.ecr.outputs.found }}
           REGISTRY: ${{ steps.ecr.outputs.registry }}
+          NPM_TOKEN: ${{ inputs.image == 'web' && github.token || '' }} # the same build as above, so the same secret
         run: |
+          # `docker push` cannot push without a tag, and the roles cannot remove one. The same build again takes every
+          # layer from this builder's own store and pushes by digest; it must be the image that was scanned and booted.
           repo="${REGISTRY}/${NAME}/${IMAGE}"
-          if [ -n "${FOUND}" ]; then
-            digest="${FOUND}"
-          else
-            docker tag "${LOCAL}" "${repo}:${TAG}"
-            docker push "${repo}:${TAG}"
-            digest=$(aws ecr describe-images --repository-name "${NAME}/${IMAGE}" --image-ids "imageTag=${TAG}" --query 'imageDetails[0].imageDigest' --output text)
+          # The scan (Trivy's cache) and a smoke script may have left files in the workspace, which is the build context.
+          git reset --quiet --hard
+          git clean -ffdxq
+          args=()
+          while IFS= read -r -d '' arg; do args+=("${arg}"); done < "${RUNNER_TEMP}/build-args"
+          docker buildx build "${args[@]}" --output "type=image,name=${repo},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "${RUNNER_TEMP}/push.json" "${CONTEXT}"
+          read -r digest config < <(python3 -I -c 'import json,sys;m=json.load(open(sys.argv[1]));print(m["containerimage.digest"], m["containerimage.config.digest"])' "${RUNNER_TEMP}/push.json")
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for ${repo} (got '${digest}')."; exit 1; }
+          # A local image's id is its config digest, or its manifest digest with Docker's containerd store.
+          scanned=$(docker image inspect "${LOCAL}" --format '{{.Id}}')
+          if [ "${scanned}" != "${config}" ] && [ "${scanned}" != "${digest}" ]; then
+            echo "::error::The pushed ${repo}@${digest} (config ${config}) is not the image that was scanned (${scanned}). It stays unsigned and untagged; run this job again."
+            exit 1
           fi
-          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for ${repo}:${TAG} (got '${digest}')."; exit 1; }
           { echo "digest=${digest}"; echo "ref=${repo}@${digest}"; } >> "$GITHUB_OUTPUT"
-
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        if: ${{ inputs.push }}
-        with:
-          cosign-release: v2.6.5
 
       - name: Cache the verified syft archive (the checksum is checked again on every use)
         if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
@@ -355,6 +414,19 @@ jobs:
           cosign attest --yes --tlog-upload=false --new-bundle-format --type https://onepeek.info/attestations/build/v1 \
             --predicate "${RUNNER_TEMP}/build-record.json" --key "${SIGNING_KEY}" "${REF}"
 
+      - name: Tag it tree-<tree sha>, last (signature and labels verified first), or use the image another run tagged
+        id: tag
+        if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
+        timeout-minutes: 3
+        env:
+          IMAGE: ${{ inputs.image }}
+          TREE: ${{ steps.id.outputs.tree }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+        run: |
+          python3 -I "${RUNNER_TEMP}/image_identity.py" tag --name "${NAME}" --image "${IMAGE}" --key "${SIGNING_KEY}" \
+            --tree "${TREE}" --digest "${DIGEST}"
+
       - if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -366,8 +438,8 @@ jobs:
         id: done
         env:
           PUSHED: ${{ inputs.push }}
-          REF: ${{ steps.push.outputs.ref }}
-          DIGEST: ${{ steps.push.outputs.digest }}
+          REF: ${{ steps.tag.outputs.image-ref || steps.ecr.outputs.image-ref }}
+          DIGEST: ${{ steps.tag.outputs.digest || steps.ecr.outputs.found }}
           LOCAL: ${{ steps.id.outputs.local }}
           SIGNING_KEY: ${{ inputs.signing-key }}
           FOUND: ${{ steps.ecr.outputs.found }}
