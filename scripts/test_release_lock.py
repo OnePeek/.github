@@ -866,6 +866,8 @@ class Wiring(unittest.TestCase):
             env = doc["env"]
             self.assertEqual((env["LOCK_WAIT_SECONDS"], env["LOCK_WAIT_CAP_SECONDS"], env["LOCK_QUEUED_WAIT_SECONDS"], env["LOCK_MIGRATE_WAIT_SECONDS"],
                               env["LOCK_POLL_SECONDS"]), ("1800", "7200", "3600", "900", "30"))
+        # T411: AWS's own retries for infra's lock calls, as onepeek-infra's release sets them (at most 71 s of waiting per call).
+        self.assertEqual((LOCKWF["env"]["AWS_RETRY_MODE"], LOCKWF["env"]["AWS_MAX_ATTEMPTS"]), ("standard", "8"))
         self.assertEqual(RELEASE["jobs"]["prepare"]["timeout-minutes"], 142)   # the image lookup (T356 S7)
         self.assertEqual(RELEASE["jobs"]["finish"]["timeout-minutes"], 150)   # the lock's code and the growth guard (T411); verify's steps too since REL-FAST-2; the delivery probe since T230; API client, tag and notice since T356 S7
         self.assertEqual(OPERATE["jobs"]["lock"]["timeout-minutes"], 135)

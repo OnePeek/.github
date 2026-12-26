@@ -208,7 +208,8 @@ def tag_tree(reg, digest: str, tree: str, key: str) -> dict:
     try:
         theirs = check(reg, existing, tree, key)
     except Refused as why:
-        print("::notice::%s stays on %s, which is not usable: %s. This run uses the image it built, %s." % (tag, existing, why, digest))
+        print("::notice::%s stays on %s, which is not usable: %s. This run uses the image it built, %s; no tree- tag names it, so a release of this tree builds again."
+              % (tag, existing, why, digest))
         return answer(digest, commit, "none")
     print("::notice::Another run tagged %s first (%s): that image is verified and used." % (tag, existing))
     return answer(existing, theirs, "other")

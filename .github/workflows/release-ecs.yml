@@ -433,7 +433,7 @@ jobs:
     # its signature not verifying against the release key, or its labels not this tree). The shared build-image.yml
     # (today's build steps: buildx for ARM64, Trivy, Syft SBOM, cosign sign and attest) builds the release tree, pushes
     # tree-<tree> and verifies it; the deploy job then promotes it like a found image. Never a silent skip: prepare says
-    # why in the run summary. Pinned to the v1.35.10 commit (T356 #138), like every other pin
+    # why in the run summary. Pinned to the v1.35.17 commit (T411 #146), like every other pin
     # (decision 1482). Needs the deploy role to trust build-image.yml (onepeek-infra
     # release_workflows).
     needs: prepare
@@ -442,7 +442,7 @@ jobs:
       contents: read
       id-token: write
       packages: read # web only: @onepeek/* in the build (build-image.yml's build-web job)
-    uses: OnePeek/.github/.github/workflows/build-image.yml@a03ba7c1f9e2a91b9b918ead52f55966bc25fc18 # v1.35.13
+    uses: OnePeek/.github/.github/workflows/build-image.yml@acf0c543073fd96ec24ce9aba956fef6024161f7 # v1.35.17
     with:
       runner: ${{ inputs.runner }}
       image: ${{ inputs.image }}

@@ -33,8 +33,9 @@
 #       smoke-script: scripts/image-smoke.sh
 #       push: false       # true once S12 is applied, with role-to-assume and signing-key
 #
-# Outputs: tree, tag (tree-<tree>), image-ref (the pushed <repo>@<digest>, or the local tag when not pushed), digest
-# (empty when not pushed), pushed.
+# Outputs: tree, tag (tree-<tree>), image-ref (the pushed <repo>@<digest>, or the local tag with push: false), digest
+# (empty with push: false), pushed (true only when that image is at tree-<tree>). With `save: true` the artifact is the
+# image that image-ref names.
 name: build-image
 
 on:
@@ -88,13 +89,13 @@ on:
         description: "tree-<tree sha>."
         value: ${{ jobs.build.outputs.tag || jobs.build-web.outputs.tag }}
       image-ref:
-        description: "The pushed <registry>/<repository>@<digest>, or the local tag when not pushed."
+        description: "The pushed <registry>/<repository>@<digest>, or the local tag with push: false."
         value: ${{ jobs.build.outputs.image-ref || jobs.build-web.outputs.image-ref }}
       digest:
-        description: "The pushed digest, or empty when not pushed."
+        description: "The digest in ECR, or empty with push: false."
         value: ${{ jobs.build.outputs.digest || jobs.build-web.outputs.digest }}
       pushed:
-        description: "true when the image is in ECR at tree-<tree sha>, signed and attested."
+        description: "true when the image is in ECR at tree-<tree sha>, signed and attested. false with push: false, and when an unusable image keeps that tag: image-ref and digest then name this run's signed image, which no release finds."
         value: ${{ jobs.build.outputs.pushed || jobs.build-web.outputs.pushed }}
 
 permissions: {}
@@ -163,6 +164,17 @@ jobs:
           role-to-assume: ${{ inputs.role-to-assume }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: ${{ github.event.repository.name }}-build-${{ github.run_id }}
+
+      - name: This workflow's own commit (scripts/image_identity.py is read at it)
+        if: ${{ inputs.push }}
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          # actions/checkout with an empty ref silently checks out the default branch, so the value is refused first.
+          if ! [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::job.workflow_sha is '${WORKFLOW_SHA}', not a 40-character commit SHA, so image_identity.py cannot be read at this workflow's own commit; nothing is built or pushed."
+            exit 1
+          fi
 
       - name: OnePeek/.github at this workflow's commit (scripts/image_identity.py only)
         if: ${{ inputs.push }}
@@ -276,6 +288,7 @@ jobs:
           ignore-unfixed: false
           trivyignores: ${{ steps.waiver.outputs.file }}
           version: v0.76.1
+          cache-dir: ${{ runner.temp }}/trivy-cache # saved at the job's end, so out of the workspace, which the push step cleans
         env:
           TRIVY_PLATFORM: linux/arm64
 
@@ -289,31 +302,6 @@ jobs:
           IMAGE_COMMIT: ${{ steps.id.outputs.commit }}
           SMOKE_TOKEN: ${{ secrets.smoke-token }}
         run: bash "${SMOKE}"
-
-      - name: Pull the found image, so that a later job can boot it like a built one
-        if: ${{ inputs.save && inputs.push && steps.ecr.outputs.found != '' }}
-        timeout-minutes: 10
-        env:
-          LOCAL: ${{ steps.id.outputs.local }}
-          REF: ${{ steps.ecr.outputs.image-ref }}
-        run: |
-          docker pull --quiet --platform linux/arm64 "${REF}"
-          docker tag "${REF}" "${LOCAL}"
-
-      - name: Save the built image for later jobs of this run
-        if: ${{ inputs.save }}
-        env:
-          LOCAL: ${{ steps.id.outputs.local }}
-          IMAGE: ${{ inputs.image }}
-        run: docker save "${LOCAL}" | gzip -1 > "${RUNNER_TEMP}/image-${IMAGE}.tar.gz"
-
-      - if: ${{ inputs.save }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: image-${{ inputs.image }}
-          path: ${{ runner.temp }}/image-${{ inputs.image }}.tar.gz
-          retention-days: 1
-          compression-level: 0
 
       - name: Push the image by digest, no tag yet (only after the scan and the smoke)
         id: push
@@ -329,7 +317,7 @@ jobs:
           # `docker push` cannot push without a tag, and the roles cannot remove one. The same build again takes every
           # layer from this builder's own store and pushes by digest; it must be the image that was scanned and booted.
           repo="${REGISTRY}/${NAME}/${IMAGE}"
-          # The scan (Trivy's cache) and a smoke script may have left files in the workspace, which is the build context.
+          # The scan and a smoke script may have left files in the workspace, which is the build context.
           git reset --quiet --hard
           git clean -ffdxq
           args=()
@@ -427,6 +415,31 @@ jobs:
           python3 -I "${RUNNER_TEMP}/image_identity.py" tag --name "${NAME}" --image "${IMAGE}" --key "${SIGNING_KEY}" \
             --tree "${TREE}" --digest "${DIGEST}"
 
+      - name: Pull the image another run built (found, or first to the tag), so that the artifact is the image-ref output
+        if: ${{ inputs.save && inputs.push && (steps.ecr.outputs.found != '' || steps.tag.outputs.tagged == 'other') }}
+        timeout-minutes: 10
+        env:
+          LOCAL: ${{ steps.id.outputs.local }}
+          REF: ${{ steps.tag.outputs.image-ref || steps.ecr.outputs.image-ref }}
+        run: |
+          docker pull --quiet --platform linux/arm64 "${REF}"
+          docker tag "${REF}" "${LOCAL}"
+
+      - name: Save the built image for later jobs of this run (after the tag step, which may choose another run's image)
+        if: ${{ inputs.save }}
+        env:
+          LOCAL: ${{ steps.id.outputs.local }}
+          IMAGE: ${{ inputs.image }}
+        run: docker save "${LOCAL}" | gzip -1 > "${RUNNER_TEMP}/image-${IMAGE}.tar.gz"
+
+      - if: ${{ inputs.save }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ inputs.image }}
+          path: ${{ runner.temp }}/image-${{ inputs.image }}.tar.gz
+          retention-days: 1
+          compression-level: 0
+
       - if: ${{ inputs.push && steps.ecr.outputs.found == '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -443,14 +456,23 @@ jobs:
           LOCAL: ${{ steps.id.outputs.local }}
           SIGNING_KEY: ${{ inputs.signing-key }}
           FOUND: ${{ steps.ecr.outputs.found }}
+          TAG: ${{ steps.id.outputs.tag }}
+          TAGGED: ${{ steps.tag.outputs.tagged }} # put, keep, other (another run's image) or none (the tag is on an unusable image)
         run: |
           if [ "${PUSHED}" = "true" ]; then
             cosign verify --experimental-oci11 --insecure-ignore-tlog=true --key "${SIGNING_KEY}" "${REF}" >/dev/null
-            { echo "image-ref=${REF}"; echo "digest=${DIGEST}"; echo "pushed=true"; } >> "$GITHUB_OUTPUT"
+            { echo "image-ref=${REF}"; echo "digest=${DIGEST}"; } >> "$GITHUB_OUTPUT"
             # No test-and-echo inside a command substitution here: under bash -e an empty FOUND makes it, and so the whole
             # assignment, exit 1 after the signature was verified (T403, web release run 50501778857).
             line="build-image: ${REF} signed and verified."
             if [ -n "${FOUND}" ]; then line="build-image: ${REF} signed and verified (reused: this tree was pushed before)."; fi
+            if [ "${TAGGED}" = "other" ]; then line="build-image: ${REF} signed and verified (another run tagged this tree first; its image is used)."; fi
+            if [ "${TAGGED}" = "none" ]; then
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              line="build-image: ${REF} signed and verified, by its digest only: ${TAG} stays on an unusable image, so a release of this tree builds again."
+            else
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+            fi
           else
             { echo "image-ref=${LOCAL}"; echo "digest="; echo "pushed=false"; } >> "$GITHUB_OUTPUT"
             line="build-image: ${LOCAL} built, scanned and booted; not pushed (push: false)."
