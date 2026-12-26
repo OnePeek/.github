@@ -157,7 +157,7 @@ jobs:
             echo "commit=${GITHUB_SHA}"; echo "short=sha-${GITHUB_SHA:0:12}"; } >> "$GITHUB_OUTPUT"
           echo "Building ${IMAGE} at tree ${tree} (commit ${GITHUB_SHA}), push ${PUSH}."
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         if: ${{ inputs.push }}
         with:
           role-to-assume: ${{ inputs.role-to-assume }}
@@ -181,7 +181,7 @@ jobs:
           mv _gh/scripts/image_identity.py "${RUNNER_TEMP}/image_identity.py"
           rm -rf _gh
 
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         if: ${{ inputs.push }}
         with:
           cosign-release: v2.6.5
