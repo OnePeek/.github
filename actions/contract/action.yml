@@ -4,7 +4,9 @@
 # jobs merged", orchestrator ruling R-S2i-1). The calling repo is taken at the pull request; the other repos at dev for
 # a pull request into dev; for a release pull request, at their release candidate: the head commit of their open
 # dev -> release pull request, else their release branch, so what is checked is the exact version that ships; and at
-# release for a hotfix/* pull request into release. The checks themselves live in onepeek-infra's scripts/contract.py.
+# release for a hotfix/* pull request into release. An infra pull request into release is checked against the backend's
+# release branch as well (T435): the backend that runs reads the services file as soon as infra has applied it.
+# The checks themselves live in onepeek-infra's scripts/contract.py.
 name: contract
 description: The calling repo against the other repos' real config and loaders (decision 153).
 
@@ -114,6 +116,16 @@ runs:
         path: _backend
         persist-credentials: false
 
+    - name: backend-service at release, what runs now (infra pull requests into release only; T435)
+      if: ${{ inputs.role == 'infra' && inputs.base_ref == 'release' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ github.repository_owner }}/backend-service
+        ref: release
+        token: ${{ steps.app.outputs.token }}
+        path: _released_backend
+        persist-credentials: false
+
     - name: onepeek-web at its ref
       if: ${{ inputs.role == 'infra' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -148,6 +160,7 @@ runs:
       shell: bash
       env:
         ROLE: ${{ inputs.role }}
+        BASE_REF: ${{ inputs.base_ref }}
       run: |
         # No AWS credentials or settings from the runner reach the loaders.
         unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION
@@ -157,4 +170,5 @@ runs:
           web) sides=(--web _web) ;;
           infra) sides=(--backend _backend --web _web) ;;
         esac
+        if [ "${ROLE}" = infra ] && [ "${BASE_REF}" = release ]; then sides+=(--released-backend _released_backend); fi
         uvx --with pyyaml==6.0.3 python _infra/scripts/contract.py --infra _infra "${sides[@]}"

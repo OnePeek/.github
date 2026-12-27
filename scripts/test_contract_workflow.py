@@ -22,14 +22,20 @@ def step(name: str) -> dict:
     return next(s for s in STEPS if s.get("name", "").startswith(name))
 
 
-def condition(s: dict, role: str) -> bool:
-    """Evaluates the step's `if:` for a role (the only forms used: none, role == 'x', role != 'x')."""
+def condition(s: dict, role: str, base: str = "dev") -> bool:
+    """Evaluates the step's `if:` for a role and a base branch (the only forms used: none, or role and base_ref compared
+    with a word, joined by &&)."""
     expr = str(s.get("if", "")).strip()
     if not expr:
         return True
-    match = re.fullmatch(r"\$\{\{ inputs\.role (==|!=) '(\w+)' \}\}", expr)
-    assert match, expr
-    return (role == match.group(2)) == (match.group(1) == "==")
+    assert expr.startswith("${{ ") and expr.endswith(" }}"), expr
+    asked = {"role": role, "base_ref": base}
+    for term in expr[4:-3].split(" && "):
+        match = re.fullmatch(r"inputs\.(role|base_ref) (==|!=) '(\w+)'", term)
+        assert match, expr
+        if (asked[match.group(1)] == match.group(3)) != (match.group(2) == "=="):
+            return False
+    return True
 
 
 def run(name: str, env: dict[str, str], gh: str = "echo gh must not be called >&2; exit 9") -> tuple[subprocess.CompletedProcess[str], str]:
@@ -46,11 +52,11 @@ def run(name: str, env: dict[str, str], gh: str = "echo gh must not be called >&
         return out, output.read_text() if output.exists() else ""
 
 
-def checkouts(role: str) -> dict[str, str]:
+def checkouts(role: str, base: str = "dev") -> dict[str, str]:
     """{path: repository or 'this pull request'} for the checkouts a role runs."""
     found = {}
     for s in STEPS:
-        if str(s.get("uses", "")).startswith("actions/checkout@") and condition(s, role):
+        if str(s.get("uses", "")).startswith("actions/checkout@") and condition(s, role, base):
             path = s["with"]["path"].replace("${{ inputs.role }}", role)
             found[path] = str(s["with"].get("repository", "this pull request")).split("/")[-1]
     return found
@@ -129,7 +135,8 @@ class OtherRef(unittest.TestCase):
         for s in STEPS:
             if "repository" in s.get("with", {}):
                 repo = s["with"]["repository"].split("/")[-1]
-                self.assertEqual(s["with"]["ref"], "${{ steps.ref.outputs." + refs[repo] + " }}")
+                released = s["with"]["path"] == "_released_backend"   # T435: always what runs, never the release candidate
+                self.assertEqual(s["with"]["ref"], "release" if released else "${{ steps.ref.outputs." + refs[repo] + " }}")
                 self.assertEqual(s["with"]["token"], "${{ steps.app.outputs.token }}")
                 self.assertFalse(s["with"]["persist-credentials"])
 
@@ -200,6 +207,39 @@ class Sides(unittest.TestCase):
         node = next(s for s in STEPS if str(s.get("uses", "")).startswith("actions/setup-node@"))
         self.assertEqual([r for r in ("backend", "web", "infra") if condition(node, r)], ["web", "infra"])
         self.assertEqual(node["with"]["node-version-file"], "_web/.node-version")
+
+
+class ReleasedBackend(unittest.TestCase):
+    """T435: an infra pull request into release is checked against the backend that runs too, because that one reads the
+    new services file until the next backend release."""
+
+    PATH = "_released_backend"
+
+    def sides(self, role: str, base: str) -> str:
+        """The arguments the last step gives contract.py, with a stub uvx that prints them."""
+        with tempfile.TemporaryDirectory() as d:
+            stub = Path(d, "uvx")
+            stub.write_text('#!/bin/bash\necho "$*"\n')
+            stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+            out = subprocess.run(["bash", "-eo", "pipefail", "-c", step("The contract between repos")["run"]], capture_output=True, text=True,
+                                 env={**os.environ, "ROLE": role, "BASE_REF": base, "PATH": f"{d}:{os.environ['PATH']}"})  # fmt: skip
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return out.stdout.strip().split("contract.py ", 1)[1]
+
+    def test_only_an_infra_pull_request_into_release_checks_out_the_released_backend(self):
+        for role in ("backend", "web", "infra"):
+            for base in ("dev", "release"):
+                self.assertEqual(self.PATH in checkouts(role, base), (role, base) == ("infra", "release"), (role, base))
+        self.assertEqual(checkouts("infra", "release")[self.PATH], "backend-service")
+
+    def test_the_script_gets_it_exactly_when_it_is_checked_out(self):
+        self.assertEqual(self.sides("infra", "release"), "--infra _infra --backend _backend --web _web --released-backend _released_backend")
+        self.assertEqual(self.sides("infra", "dev"), "--infra _infra --backend _backend --web _web")
+        self.assertEqual(self.sides("backend", "release"), "--infra _infra --backend _backend")
+        self.assertEqual(self.sides("web", "release"), "--infra _infra --web _web")
+
+    def test_the_step_reads_the_base_branch_the_caller_names(self):
+        self.assertEqual(step("The contract between repos")["env"], {"ROLE": "${{ inputs.role }}", "BASE_REF": "${{ inputs.base_ref }}"})
 
 
 if __name__ == "__main__":
