@@ -87,7 +87,7 @@ on:
         type: boolean
         default: false
       open-check:
-        description: Ask the backend, before the first roll and again once the new worker has replaced the old one, whether processes that start now would open (`app-run switch release-check`, a one-off of the worker family on the new image; T435). Exit 0 goes on; 3 (no), 6 (not compared in time), any other code and a task without one stop the release, 4 (closed by the switch) too unless open-check-allow-closed. A stop before the first roll changes no process; a later one puts every service back. Only for the backend image; needs migrate, not with assets.
+        description: Ask the backend, before the first roll and again once the new worker has replaced the old one, whether processes that start now would open (`app-run switch release-check`, a one-off of the worker family on the new image; T435). Exit 0 goes on; 3 (no), 6 (not compared in time), any other code and a task without one stop the release, 4 (closed by the switch) too unless open-check-allow-closed. A stop before the first roll changes no process; a later one puts every service back. Only for the backend image; needs migrate, not with assets. Refused before the build unless worker rolls alone in an order before every other backend service (onepeek-infra rollout_orders), the daemons at order 0 excepted.
         type: boolean
         default: false
       open-check-allow-closed:
@@ -374,6 +374,26 @@ jobs:
         run: |
           echo "::error::open-check needs image: backend, migrate: true and no assets."
           exit 1
+      - name: open-check needs worker alone in an order before every other backend service (taskdef/index.json; T435)
+        # Before the build, db-bootstrap and migrate; the release lock is held, so no infra apply changes the orders before
+        # the rollout reads them again. A dry run checks too: it only reads.
+        if: ${{ inputs.open-check && steps.order.outputs.skip != 'true' }}
+        run: |
+          aws s3 cp "s3://${NAME}-deploy/taskdef/index.json" index.json --only-show-errors
+          python3 - <<'PY'
+          import json
+          rolled = [e for e in json.load(open("index.json")).values() if e["image"] == "backend" and e["kind"] != "one-off"]
+          first = "infra's rollout_orders (onepeek-infra modules/aws/runtime) must be live first: worker before every other backend service."
+          worker = next((e["order"] for e in rolled if e["service"] == "worker"), None)
+          if worker is None:
+              raise SystemExit("::error::open-check: taskdef/index.json names no worker service of the backend; " + first)
+          # The daemons at order 0 are no processes behind the door; they may come before worker, never beside it.
+          wrong = sorted(e["service"] for e in rolled if e["service"] != "worker" and (
+              e["order"] == worker or (e["order"] < worker and (e["kind"], e["order"]) != ("daemon", 0))))
+          if wrong:
+              raise SystemExit("::error::open-check: rolled with or before worker (order %d): %s; %s" % (worker, ", ".join(wrong), first))
+          print("worker rolls alone at order %d, before every other backend service." % worker)
+          PY
       - name: Refuse at once a migrating release with no db-bootstrap role
         if: ${{ steps.order.outputs.skip != 'true' }}
         env:

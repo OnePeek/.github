@@ -844,6 +844,7 @@ class OpenCheck(unittest.TestCase):
     roll, and again once the new worker has replaced the old one; only the exit code answers."""
 
     FIRST, ROLL = "Would a process that starts now open?", "Verify, render, register and update each order"
+    ORDERS = "open-check needs worker alone"
     REVISION = "arn:aws:ecs:ap-south-1:111111111111:task-definition/onepeek-preprod-worker:7"
     ONCE = '"command":["switch","release-check"]'
     WAITING = '"command":["switch","release-check","--wait-seconds","180"]'
@@ -987,6 +988,36 @@ esac"""
         out = self.first(DRY_RUN="true")
         self.assertEqual((out.returncode, out.calls), (0, ""))
         self.assertIn("release-check", out.stdout)
+
+    def orders(self, index: dict | None = None, aws: str = "", **orders: int):
+        """INDEX with these orders, as infra publishes it, through the refusal in prepare."""
+        index = {f: {**e, "order": orders.get(e["service"], e["order"])} for f, e in INDEX.items()} if index is None else index
+        stub = aws or f"""case "$*" in *"taskdef/index.json"*) echo '{json.dumps(index)}' > index.json;; esac"""
+        return run_step(step("prepare", self.ORDERS), stub)[0]
+
+    def test_worker_alone_and_first_passes_with_the_daemons_at_0_before_it(self):
+        out = self.orders(worker=1, api=2)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_worker_beside_or_behind_another_service_is_refused_by_name(self):
+        # The first case is infra's rollout_orders = {}: every service at order 1.
+        for orders, named in (({}, "api"), ({"worker": 2}, "api"), ({"worker": 0, "api": 2}, "pgbouncer, valkey"),
+                              ({"worker": 2, "api": 3, "valkey": 1}, "valkey")):
+            out = self.orders(**orders)
+            self.assertEqual(out.returncode, 1, orders)
+            self.assertRegex(out.stderr, rf"::error::open-check: rolled with or before worker \(order \d\): {named}; infra's rollout_orders .* must be live first")
+
+    def test_an_index_without_worker_or_unreadable_is_refused(self):
+        out = self.orders(index={})
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("names no worker service", out.stderr)
+        self.assertNotEqual(self.orders(aws="exit 254").returncode, 0)
+
+    def test_the_orders_are_checked_in_prepare_only_with_open_check(self):
+        st = step_of("prepare", self.ORDERS)
+        for on, skip, runs in ((True, "false", True), (False, "false", False), (True, "true", False)):
+            expr = st["if"].replace("steps.order.outputs.skip", repr(skip))
+            self.assertEqual(step_condition(expr, True, {"open-check": on}, {}), runs, (on, skip))
 
     def test_it_is_refused_for_another_image_without_migrate_or_with_assets(self):
         st = step_of("prepare", "open-check is only for the backend image")
