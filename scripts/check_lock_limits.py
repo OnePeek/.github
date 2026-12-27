@@ -6,8 +6,8 @@ that fit the runners"; ci-runners.md §5.4 rule 3).
 
 Fails when, for any waiting job of the shared workflows:
   - its job limit is below its wait cap plus its other steps' limits, or above its TIMEOUT_EXCEPTIONS entry or its
-    class's lint cap. The steps' limits are read from their own `timeout-minutes`; the table adds only what no step
-    limit bounds (`untimed`). A waiting step with its own limit counts with that limit, which must hold its wait cap and
+    class's lint cap (a row with `over_class_cap` is held by its entry and the machine's lifetime alone). The steps'
+    limits are read from their own `timeout-minutes`; the table adds only what no step limit bounds (`untimed`). A waiting step with its own limit counts with that limit, which must hold its wait cap and
     the work after the wait in the same step (`inner`, the put-back);
   - its job limit is above its class's reaper lifetime less 20 minutes, read from onepeek-infra config/ci.yaml
     (runner.max_lifetime_minutes; on-demand for stateful, spot for every other class; the class from the job's runs-on
@@ -39,7 +39,8 @@ WAITING = ("lock_take", "lock_finish", "lock_freeze")  # lock_freeze waits for a
 # no `timeout-minutes` may take. Every other step limit is read from the workflow.
 TABLE: dict[tuple[str, str], dict] = {
     ("release-ecs.yml", "prepare"): {"cap": 120, "cap_env": "LOCK_WAIT_CAP_SECONDS", "inner": 0, "untimed": 15},  # order check, take, version
-    ("release-ecs.yml", "finish"): {"cap": 15, "cap_env": "LOCK_MIGRATE_WAIT_SECONDS", "inner": 20, "untimed": 11},  # the verify steps with no limit (RV-111 N1), the results step (T356 S7)
+    ("release-ecs.yml", "finish"): {"cap": 15, "cap_env": "LOCK_MIGRATE_WAIT_SECONDS", "inner": 20, "untimed": 11,  # the verify steps with no limit (RV-111 N1), the results step (T356 S7)
+                                      "over_class_cap": True},  # verify, the old rules, the rollback and the unlock share one machine (T435)
     ("operate.yml", "lock"): {"cap": 120, "cap_env": "LOCK_WAIT_CAP_SECONDS", "inner": 0, "untimed": 15},
     ("operate.yml", "unlock"): {"cap": 15, "cap_env": "LOCK_MIGRATE_WAIT_SECONDS", "inner": 20, "untimed": 0},
     ("release-lock.yml", "lock"): {"cap": 120, "cap_env": "LOCK_WAIT_CAP_SECONDS", "inner": 0, "untimed": 15},
@@ -120,7 +121,7 @@ def check(workflows: Path, life: dict[str, int], table: dict | None = None) -> l
                 problems.append(f"{where}: not a named TIMEOUT_EXCEPTIONS entry (ci-runners.md §5.4 rule 3).")
             elif limit > exception:
                 problems.append(f"{where}: timeout-minutes {limit} is above its TIMEOUT_EXCEPTIONS entry {exception}.")
-            if limit > LIMITS.get(cls, 0):
+            if limit > LIMITS.get(cls, 0) and not row.get("over_class_cap"):
                 problems.append(f"{where}: timeout-minutes {limit} is above the {cls} lint cap {LIMITS.get(cls)}.")
             lifetime = life["on-demand"] if cls == "stateful" else life["spot"]
             if limit > lifetime - BOOT_AND_IDLE:

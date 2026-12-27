@@ -263,6 +263,30 @@ lock_migrate_exit() {  # lock_migrate_exit <task arn | -> -> the migrate task's 
   fi
   echo "${code}"
 }
+lock_migrate_wait() {  # lock_migrate_wait <task arn | -> -> 0 once the task has stopped; 1 when it still runs after LOCK_MIGRATE_WAIT_SECONDS (LOCK_LIVE_TASK names it) or cannot be read
+  # A task of the migrate family is never stopped and a migration never rolled back: wait for it, and keep the key while it runs.
+  local rc deadline=$((SECONDS + LOCK_MIGRATE_WAIT_SECONDS))
+  while :; do
+    rc=0
+    LOCK_LIVE_TASK=$(lock_migrate_live "$1" "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}") || rc=$?
+    if [ "${rc}" -eq 2 ]; then return 1; fi
+    if [ "${rc}" -eq 1 ]; then return 0; fi
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      echo "::error::The migrate task ${LOCK_LIVE_TASK} has not stopped after ${LOCK_MIGRATE_WAIT_SECONDS} s; the key is kept while it runs (a migrate task is never stopped)."; return 1
+    fi
+    echo "Waiting for the migrate task ${LOCK_LIVE_TASK} to stop."
+    sleep "${LOCK_POLL_SECONDS}"
+  done
+}
+lock_task_output() {  # lock_task_output <task arn>: why a stopped task of the migrate family ended, and its log
+  aws ecs describe-tasks --cluster "${NAME}" --tasks "$1" \
+    --query 'tasks[0].{stopCode:stopCode,stoppedReason:stoppedReason,containerReason:containers[0].reason,lastStatus:lastStatus}' --output json
+  # The family logs with awslogs to /onepeek/<env>/one-off, which this role may read (aws-stack §16 "One-off tasks").
+  local group="/onepeek/${ENVIRONMENT}/one-off" stream="migrate/migrate/${1##*/}"   # awslogs: <stream prefix>/<container name>/<task id>
+  echo "Output of migrate (${group}, ${stream}):"
+  aws logs get-log-events --log-group-name "${group}" --log-stream-name "${stream}" --limit 200 \
+    --query 'events[].[message]' --output text || echo "No output could be read: the container may never have started."
+}
 lock_fail_waiting() {  # lock_fail_waiting <holder> <scope> <run id>: the cap message; LOCK_CAPPED=1 lets a caller end at its "Wait cap reached (re-run)" step (§5.4a rule 2)
   echo "::error::waiting for $1 ($2, run $3); re-run"
   # A key that could not be given back may still name this run, so the run does not hold "nothing": no cap, the
@@ -454,6 +478,48 @@ json.dump(record, open("lock-phase-mine.json", "w"))'
     done
     echo "s3://${LOCK_BUCKET}/${key}: phase $1."
   done
+}
+lock_field() {  # lock_field <file> <field> -> a field of a record, or nothing
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$1" "$2"
+}
+lock_publish_rules() {  # lock_publish_rules <migrate revision> <migrating | rolling> <new | old>: runs this release's (new) or the earlier (old) image's `publish-rules` once; 1 when the rules may not be published
+  # The record names the task while it runs. A record that is rolling stays rolling, or a lost run would never be put back;
+  # it names the task as rules_task, which lock_finish waits for.
+  local field=migrate_task task code
+  if [ "$2" = "rolling" ]; then field=rules_task; fi
+  lock_write_phase "$2" "{\"${field}\": null}" || return 1
+  task=$(aws ecs run-task --cluster "${NAME}" --task-definition "$1" --started-by "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+    --overrides '{"containerOverrides":[{"name":"migrate","command":["publish-rules"]}]}' --query 'tasks[0].taskArn' --output text) || task=""
+  if [ -z "${task}" ] || [ "${task}" = "None" ]; then echo "::error::run-task started no publish-rules task."; return 1; fi
+  lock_write_phase "$2" "{\"${field}\": \"${task}\"}" || return 1
+  echo "Started publish-rules (${task##*/}, ${1##*/}); waiting."
+  if ! aws ecs wait tasks-stopped --cluster "${NAME}" --tasks "${task}"; then echo "::error::publish-rules (${task##*/}) has not stopped."; return 1; fi
+  if [ "$2" = "rolling" ]; then lock_write_phase rolling '{"rules_task": null}' || return 1; else lock_write_phase locked || return 1; fi
+  code=$(lock_migrate_exit "${task}")
+  case "${code}" in
+    0) echo "publish-rules: done (${1##*/})." ;;
+    2) # the image does not know the command: true of an old image; this release's own was said to have it
+      if [ "$3" = "old" ]; then echo "::notice::The image of ${1##*/} has no command publish-rules (exit code 2): nothing to publish."; return 0; fi
+      echo "::error::This release's image does not know publish-rules (exit code 2), but its caller switched it on."; lock_task_output "${task}"; return 1 ;;
+    *) echo "::error::publish-rules ended with exit code ${code}."; lock_task_output "${task}"; return 1 ;;
+  esac
+}
+lock_rules_back() {  # after a release that did not end well: the old image publishes its rules again (rules_back, which deploy records as its rules step starts)
+  local key etag holder phase task back
+  key=$(lock_keys) || return 1
+  if ! etag=$(lock_read "${key}" lock-rules.json); then echo "::error::s3://${LOCK_BUCKET}/${key} is unreadable."; return 1; fi
+  if [ "${etag}" = "absent" ]; then echo "No release lock of this run is held: nothing to publish."; return 0; fi
+  holder=$(lock_holder lock-rules.json) || return 1
+  if ! lock_is_mine "${holder}"; then echo "The release lock is not this run's: nothing to publish."; return 0; fi
+  back=$(lock_field lock-rules.json rules_back) || return 1
+  if [ -z "${back}" ]; then echo "The rules step never started, or no worker ran before this release: nothing to publish."; return 0; fi
+  phase=$(echo "${holder}" | cut -d' ' -f6); task=$(echo "${holder}" | cut -d' ' -f7)
+  if [ "${phase}" = "migrating" ] && ! lock_migrate_wait "${task}"; then
+    echo "::warning::The release's own rules task may still save after the old rules are published."
+    if [ -n "${LOCK_LIVE_TASK}" ]; then lock_write_phase migrating "{\"rules_task\": \"${LOCK_LIVE_TASK}\"}" || return 1; fi
+  fi
+  if [ "${phase}" != "rolling" ]; then phase=migrating; fi
+  lock_publish_rules "${back}" "${phase}" old
 }
 lock_live_revision() {  # lock_live_revision <service> <recorded revision ARN> -> LOCK_LIVE_REVISION, a revision UpdateService accepts (F589)
   # A recorded revision deregistered since (an infra apply replacing a skeleton revision) is INACTIVE: ECS still describes
@@ -696,7 +762,7 @@ for f, v in lam.items():
     || echo "::warning::The issue naming the put-back could not be opened."
 }
 lock_finish() {  # acts on this run's record by its phase, then unlocks; a record that is not this run's is left alone
-  local key keys etag holder phase="" task="" first="" repair rc live code deadline mine=()
+  local key keys etag holder phase="" task="" first="" repair rc code rules mine=()
   if ! keys=$(lock_keys); then return 1; fi
   read -r -a keys <<< "$(lock_reverse "${keys}")"
   for key in "${keys[@]}"; do   # the scope keys first, release.json last
@@ -726,19 +792,7 @@ lock_finish() {  # acts on this run's record by its phase, then unlocks; a recor
   fi
   case "${phase}" in
     migrating)
-      # The migrate task is never stopped and a migration never rolled back: wait for it, and keep the key while it runs.
-      deadline=$((SECONDS + LOCK_MIGRATE_WAIT_SECONDS))
-      while :; do
-        rc=0
-        live=$(lock_migrate_live "${task}" "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}") || rc=$?
-        if [ "${rc}" -eq 2 ]; then return 1; fi
-        if [ "${rc}" -eq 1 ]; then break; fi
-        if [ "${SECONDS}" -ge "${deadline}" ]; then
-          echo "::error::The migrate task ${live} has not stopped after ${LOCK_MIGRATE_WAIT_SECONDS} s; the key is kept while it runs (a migrate task is never stopped)."; return 1
-        fi
-        echo "Waiting for the migrate task ${live} to stop."
-        sleep "${LOCK_POLL_SECONDS}"
-      done
+      if ! lock_migrate_wait "${task}"; then return 1; fi
       code=$(lock_migrate_exit "${task}")
       echo "The migrate task ${task} has stopped; exit code ${code}." | tee -a "${GITHUB_STEP_SUMMARY}" ;;
     rolling)
@@ -748,6 +802,11 @@ lock_finish() {  # acts on this run's record by its phase, then unlocks; a recor
       fi
       echo "put-back=true" >> "${GITHUB_OUTPUT:-/dev/null}" ;;   # for the release notice
   esac
+  rules=$(lock_field "${first}" rules_task) || return 1
+  if [ -n "${rules}" ] && ! lock_migrate_wait "${rules}"; then   # phase migrating: the next release waits for it too
+    lock_write_phase migrating "{\"migrate_task\": \"${rules}\"}" || true
+    return 1
+  fi
   for key in "${mine[@]}"; do
     rc=0
     lock_delete "${key%%=*}" "${key#*=}" || rc=$?
