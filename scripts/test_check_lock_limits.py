@@ -33,8 +33,8 @@ class Limits(unittest.TestCase):
         self.assertEqual(c.check(WORKFLOWS, LIFE), [])
 
     def test_a_limit_below_its_cap_plus_its_other_steps_fails(self):
-        problems = self.check(("release-ecs.yml", "    timeout-minutes: 142   #", "    timeout-minutes: 140   #"))
-        self.assertTrue(any("timeout-minutes 140 is below its wait cap and its other steps' limits, 142 in all" in p for p in problems), problems)
+        problems = self.check(("release-ecs.yml", "    timeout-minutes: 144   #", "    timeout-minutes: 140   #"))
+        self.assertTrue(any("timeout-minutes 140 is below its wait cap and its other steps' limits, 144 in all" in p for p in problems), problems)
 
     def test_the_other_steps_limits_are_read_from_the_workflow(self):
         # finish: the verify steps (68, the delivery probe's 8 included, T230), its deployment record (10), its unlock step (40),

@@ -3,7 +3,7 @@
 # dev after the switch-over; playbook §5.4); prod is promote-only (promote.yml, UC-DEL-003), so this workflow refuses
 # environment prod. The caller only passes inputs. Five stages (foundation-reset W2.1: each job waits about a minute for
 # a runner, so the steps are grouped by stage, not one job per step), in order:
-# prepare (the cross-repo release lock and the order check, playbook §5.4; the version; T356 S7: the tested image of
+# prepare (the cross-repo release lock and the order check, playbook §5.4; with event-routes the live event routes; the version; T356 S7: the tested image of
 # this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml; beside it
 # build-extra, the sandbox image, found by its content or built, only when the caller names extra-images), db-bootstrap (backend only;
 # a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, the rules with publish-rules, assets, the
@@ -84,6 +84,10 @@ on:
         default: false
       publish-rules:
         description: Run the image's command `publish-rules` as a one-off of the migrate task right after migrate, before any process changes; after a release that did not end well the old image runs it again before the put-back (T435). Needs migrate. Any exit code but 0 stops the release, 2 (the image has no such command) included; only the old image may answer 2, which means it has nothing to publish.
+        type: boolean
+        default: false
+      event-routes:
+        description: Refuse the release, before anything is built, migrated or deployed, when the live event bus does not deliver a type that this commit's listening modules subscribe to (contract/needs.json; scripts/event_routes.py, T435). Only for the backend image. Needs sns:ListSubscriptionsByTopic and sns:GetSubscriptionAttributes on the topic in the deploy role (onepeek-infra modules/aws/deploy-roles).
         type: boolean
         default: false
       assets:
@@ -171,7 +175,7 @@ jobs:
     # The finish job ends it by its phase, always. Then the order check: a release of a commit older than what runs is a
     # skip. Then row 1, the version. Its limit is the wait cap (120) plus 15 (a named TIMEOUT_EXCEPTIONS entry, §5.4a).
     runs-on: onepeek-arm64-od
-    timeout-minutes: 142   # the wait cap 120, 15 for its short steps, 2 + 5 for the image lookup (T356 S7)
+    timeout-minutes: 144   # the wait cap 120, 15 for its short steps, 2 for the event routes (T435), 2 + 5 for the image lookup (T356 S7)
     permissions:
       contents: read
       id-token: write
@@ -327,6 +331,31 @@ jobs:
             esac
           done
           echo "skip=${skip}" >> "$GITHUB_OUTPUT"
+      - name: OnePeek/.github at this workflow's commit (scripts/event_routes.py and scripts/image_identity.py)
+        if: ${{ steps.order.outputs.skip != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: OnePeek/.github
+          ref: ${{ job.workflow_sha }}
+          path: _gh
+          sparse-checkout: |
+            scripts/event_routes.py
+            scripts/image_identity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Event routes. The live bus delivers every type this commit's modules listen to (backend only, read only)
+        if: ${{ inputs.event-routes && steps.order.outputs.skip != 'true' }}
+        timeout-minutes: 2
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          # The release lock is held, so no infra apply changes the routes between this check and the rollout. A dry run
+          # checks too: nothing here writes.
+          if [ "${IMAGE}" != "backend" ]; then echo "::error::event-routes is only for the backend image, not ${IMAGE}."; exit 1; fi
+          if ! { python3 -m venv "${RUNNER_TEMP}/routes" && "${RUNNER_TEMP}/routes/bin/pip" install --quiet pyyaml==6.0.3; }; then
+            echo "::error::The live event routes could not be checked: PyYAML did not install. Nothing was built, migrated or deployed; run this release again."; exit 1
+          fi
+          "${RUNNER_TEMP}/routes/bin/python" -I _gh/scripts/event_routes.py --name "${NAME}" --environment "${ENVIRONMENT}" --region "${AWS_REGION}" --needs contract/needs.json
       - name: publish-rules needs migrate (it runs as a one-off of the migrate task)
         if: ${{ inputs.publish-rules && !inputs.migrate }}
         run: |
@@ -392,16 +421,6 @@ jobs:
         timeout-minutes: 2
         with:
           cosign-release: v2.6.5
-      - name: OnePeek/.github at this workflow's commit (scripts/image_identity.py only)
-        if: ${{ steps.order.outputs.skip != 'true' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: OnePeek/.github
-          ref: ${{ job.workflow_sha }}
-          path: _gh
-          sparse-checkout: scripts/image_identity.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - name: The tested image of this tree (tree-<tree sha>, signed, labelled with this tree), or the build fallback
         id: image
         if: ${{ steps.order.outputs.skip != 'true' }}

@@ -832,6 +832,66 @@ class PublishRules(unittest.TestCase):
         self.assertEqual(run_step(st["run"], "")[0].returncode, 1)
 
 
+class EventRoutesStep(unittest.TestCase):
+    """T435: with event-routes, prepare refuses a backend release whose live event routes are missing, before the build,
+    db-bootstrap and migrate. The check itself is scripts/test_event_routes.py's."""
+
+    NAME = "Event routes."
+    # python3 -m venv <dir>: a pip and a python that note their arguments; the python exits with $ROUTES.
+    VENV = """mkdir -p "$3/bin"
+printf '#!/bin/bash\\nexit %s\\n' "${PIP:-0}" > "$3/bin/pip"
+printf '#!/bin/bash\\necho "routes $*"\\nexit %s\\n' "${ROUTES:-0}" > "$3/bin/python"
+chmod +x "$3"/bin/*"""
+
+    def check(self, image: str = "backend", **env: str):
+        script = step("prepare", self.NAME)
+        with tempfile.TemporaryDirectory() as d:
+            out, _, _ = run_step(script, "", {"IMAGE": image, "RUNNER_TEMP": d, **env}, extra_stubs={"python3": self.VENV})
+        return out
+
+    def test_it_runs_only_with_the_input_and_never_on_a_skip(self):
+        st = step_of("prepare", self.NAME)
+        cases = ((True, "false", True), (True, "true", False), (False, "false", False), (False, "true", False))
+        for on, skip, runs in cases:
+            for dry_run in (True, False):   # it only reads, so a dry run checks too
+                expr = st["if"].replace("steps.order.outputs.skip", repr(skip))
+                self.assertEqual(step_condition(expr, True, {"event-routes": on, "dry-run": dry_run}, {}), runs, (on, skip, dry_run))
+        declared = RELEASE[True]["workflow_call"]["inputs"]["event-routes"]
+        self.assertEqual((declared["type"], declared["default"]), ("boolean", False))
+
+    def test_it_comes_after_the_order_check_and_before_the_build_db_bootstrap_and_migrate(self):
+        steps = RELEASE["jobs"]["prepare"]["steps"]
+        names = [s.get("name", "") for s in steps]
+        at = next(i for i, n in enumerate(names) if n.startswith(self.NAME))
+        self.assertTrue(names[at - 2].startswith("Order."), names[at - 2])
+        fetch = steps[at - 1]   # after the caller's checkout, which empties the workspace
+        self.assertIn("scripts/event_routes.py", fetch["with"]["sparse-checkout"])
+        self.assertIn("scripts/image_identity.py", fetch["with"]["sparse-checkout"])
+        self.assertEqual((fetch["with"]["path"], fetch["with"]["ref"]), ("_gh", "${{ job.workflow_sha }}"))
+        self.assertLess(at, next(i for i, n in enumerate(names) if n.startswith("The tested image of this tree")))
+        self.assertNotIn("continue-on-error", steps[at])
+        for job in ("build", "build-extra", "db-bootstrap", "deploy"):
+            self.assertIn("prepare", needs_of(job), job)
+
+    def test_it_passes_on_the_answer_of_the_check(self):
+        for code in ("0", "1"):
+            self.assertEqual(self.check(ROUTES=code).returncode, int(code))
+
+    def test_it_is_refused_for_any_other_image(self):
+        out = self.check("web")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("only for the backend image", out.stdout)
+
+    def test_a_failed_install_could_not_be_checked(self):
+        out = self.check(PIP="1")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("could not be checked", out.stdout)
+
+    def test_the_command_names_the_environment_and_this_commits_needs_file(self):
+        self.assertIn('_gh/scripts/event_routes.py --name "${NAME}" --environment "${ENVIRONMENT}" --region "${AWS_REGION}" --needs contract/needs.json',
+                      step("prepare", self.NAME))
+
+
 class Rolling(unittest.TestCase):
     """deploy writes rolling with previous and previous_lambda before the first update-service; verify writes done or
     locked (playbook §5.4a "Rollback on cancel")."""
