@@ -1575,9 +1575,9 @@ jobs:
     runs-on: onepeek-arm64-od
     # Above the sum of its step limits: the verify steps 10 + 5 + 10 + 8 + 8 + 2 + 25 = 68 (the delivery probe 8, T230),
     # the deployment record 10 and the unlock 40 (migrate wait 15, put-back 20), the API client 1 + 2 + 6 + 3 = 12, the
-    # tag 1 and the notice 1 + 1 = 2 (T356 S7), the lock's code 3 and the growth guard 1 + 1 = 2 (T411), the old rules 1 + 10 = 11 (T435), with 11 minutes for the short steps that have no limit of their own
+    # tag 1 and the notice 1 + 1 = 2 (T356 S7), the lock's code 3 and the growth guard 1 + 1 = 2 (T411), the old rules 1 + 5 = 6 (T435), with 11 minutes for the short steps that have no limit of their own
     # (RV-111 N1). A named TIMEOUT_EXCEPTIONS entry (playbook §5.4a).
-    timeout-minutes: 160
+    timeout-minutes: 155
     permissions:
       contents: write # the version tag step (REL-AUTOTAG)
       id-token: write
@@ -1804,7 +1804,7 @@ jobs:
         # after it asks for its result: the put-back runs whatever happens here.
         id: rules-back
         if: ${{ always() && inputs.publish-rules && !inputs.dry-run && steps.guard.outcome == 'success' && needs.deploy.result != 'skipped' && (cancelled() || steps.watch.outcome != 'success') }}
-        timeout-minutes: 10
+        timeout-minutes: 5   # as the new image's: this image is on the machines, the live worker runs it
         env:
           LOCK_TOKEN: ${{ needs.prepare.outputs.token }}
           LOCK_MIGRATE_WAIT_SECONDS: "120"   # for this release's own rules task, if it still runs: twice its own limit

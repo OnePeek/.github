@@ -4,6 +4,7 @@ its rules broken once. Run: python -m unittest discover -s scripts -p 'test_*.py
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import yaml
@@ -37,11 +38,11 @@ class Limits(unittest.TestCase):
 
     def test_the_other_steps_limits_are_read_from_the_workflow(self):
         # finish: the verify steps (68, the delivery probe's 8 included, T230), its deployment record (10), its unlock step (40),
-        # the API client, tag and notice steps (15, T356 S7), the lock's code (3) and the growth guard (2, T411) and 12 untimed fit in 150; a longer
+        # the API client, tag and notice steps (15, T356 S7), the lock's code (3), the growth guard (2, T411), the old rules (6, T435) and 11 untimed fit in 155; a longer
         # deployment record does not.
         record = "        timeout-minutes: 10\n        env:\n          GH_TOKEN: ${{ github.token }}\n          COMMIT: ${{ needs.prepare.outputs.commit }}\n"
         problems = self.check(("release-ecs.yml", record, record.replace("timeout-minutes: 10", "timeout-minutes: 25")))
-        self.assertTrue(any("release-ecs.yml job finish: timeout-minutes 150 is below its wait cap and its other steps' limits, 164 in all" in p
+        self.assertTrue(any("release-ecs.yml job finish: timeout-minutes 155 is below its wait cap and its other steps' limits, 170 in all" in p
                             for p in problems), problems)
 
     def test_every_mode_of_the_lock_action_but_phase_waits(self):
@@ -70,6 +71,16 @@ class Limits(unittest.TestCase):
     def test_a_limit_above_its_timeout_exceptions_entry_fails(self):
         problems = self.check(("operate.yml", "    timeout-minutes: 135\n", "    timeout-minutes: 140\n"))
         self.assertTrue(any("above its TIMEOUT_EXCEPTIONS entry 135" in p for p in problems), problems)
+
+    def test_only_finish_may_go_above_the_stateful_class_cap_and_at_most_to_160(self):
+        problems = self.check(("release-ecs.yml", "    timeout-minutes: 155\n", "    timeout-minutes: 160\n"))
+        self.assertEqual(problems, [])
+        problems = self.check(("release-ecs.yml", "    timeout-minutes: 155\n", "    timeout-minutes: 161\n"))
+        self.assertTrue(any("job finish: timeout-minutes 161 is above its TIMEOUT_EXCEPTIONS entry 160" in p for p in problems), problems)
+        # Another stateful job is refused even when its own entry would allow it.
+        with unittest.mock.patch.dict(c.TIMEOUT_EXCEPTIONS, {(c.MAPPING_REPO, "operate.yml", "lock"): 160}):
+            problems = self.check(("operate.yml", "    timeout-minutes: 135\n", "    timeout-minutes: 151\n"))
+        self.assertEqual(problems, ["operate.yml job lock: timeout-minutes 151 is above the stateful lint cap 150."])
 
     def test_a_limit_above_the_reaper_lifetime_less_20_fails(self):
         problems = c.check(WORKFLOWS, {"spot": 90, "on-demand": 150})
