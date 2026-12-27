@@ -83,7 +83,7 @@ on:
         type: boolean
         default: false
       publish-rules:
-        description: Run the image's command `publish-rules` as a one-off of the migrate task right after migrate, before any process changes; after a release that did not end well the old image runs it again before the put-back (T435). Needs migrate. Its exit code 2 means only that the image has no such command, and the release goes on; any other code but 0 stops it.
+        description: Run the image's command `publish-rules` as a one-off of the migrate task right after migrate, before any process changes; after a release that did not end well the old image runs it again before the put-back (T435). Needs migrate. Any exit code but 0 stops the release, 2 (the image has no such command) included; only the old image may answer 2, which means it has nothing to publish.
         type: boolean
         default: false
       assets:
@@ -977,7 +977,7 @@ jobs:
           . _gh/actions/release-lock/lock.sh
           # In the record, not in a job output: finish needs it when this machine is lost too.
           if [ -n "${RULES_BACK}" ]; then lock_write_phase locked "{\"rules_back\": \"${RULES_BACK}\"}" || exit 1; fi
-          if ! lock_publish_rules "${REVISION}" migrating; then echo "::error::The release stops here. No process was changed."; exit 1; fi
+          if ! lock_publish_rules "${REVISION}" migrating new; then echo "::error::The release stops here. No process was changed."; exit 1; fi
       - name: Copy /app/dist/assets to web-assets/sha-<12>/ (never overwrite) and prune old folders
         if: ${{ inputs.assets }}
         timeout-minutes: 15

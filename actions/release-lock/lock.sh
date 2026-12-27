@@ -482,7 +482,7 @@ json.dump(record, open("lock-phase-mine.json", "w"))'
 lock_field() {  # lock_field <file> <field> -> a field of a record, or nothing
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$1" "$2"
 }
-lock_publish_rules() {  # lock_publish_rules <migrate revision> <migrating | rolling>: runs `publish-rules` once; 1 when the rules may not be published
+lock_publish_rules() {  # lock_publish_rules <migrate revision> <migrating | rolling> <new | old>: runs this release's (new) or the earlier (old) image's `publish-rules` once; 1 when the rules may not be published
   # The record names the task while it runs. A record that is rolling stays rolling, or a lost run would never be put back;
   # it names the task as rules_task, which lock_finish waits for.
   local field=migrate_task task code
@@ -498,7 +498,9 @@ lock_publish_rules() {  # lock_publish_rules <migrate revision> <migrating | rol
   code=$(lock_migrate_exit "${task}")
   case "${code}" in
     0) echo "publish-rules: done (${1##*/})." ;;
-    2) echo "::notice::The image of ${1##*/} has no command publish-rules (exit code 2): nothing to publish." ;;
+    2) # the image does not know the command: true of an old image; this release's own was said to have it
+      if [ "$3" = "old" ]; then echo "::notice::The image of ${1##*/} has no command publish-rules (exit code 2): nothing to publish."; return 0; fi
+      echo "::error::This release's image does not know publish-rules (exit code 2), but its caller switched it on."; lock_task_output "${task}"; return 1 ;;
     *) echo "::error::publish-rules ended with exit code ${code}."; lock_task_output "${task}"; return 1 ;;
   esac
 }
@@ -517,7 +519,7 @@ lock_rules_back() {  # after a release that did not end well: the old image publ
     if [ -n "${LOCK_LIVE_TASK}" ]; then lock_write_phase migrating "{\"rules_task\": \"${LOCK_LIVE_TASK}\"}" || return 1; fi
   fi
   if [ "${phase}" != "rolling" ]; then phase=migrating; fi
-  lock_publish_rules "${back}" "${phase}"
+  lock_publish_rules "${back}" "${phase}" old
 }
 lock_live_revision() {  # lock_live_revision <service> <recorded revision ARN> -> LOCK_LIVE_REVISION, a revision UpdateService accepts (F589)
   # A recorded revision deregistered since (an infra apply replacing a skeleton revision) is INACTIVE: ECS still describes

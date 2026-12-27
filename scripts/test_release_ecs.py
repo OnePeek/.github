@@ -692,7 +692,7 @@ class PublishRules(unittest.TestCase):
         self.assertNotIn("if", step_of("deploy", "Record every service's"))   # so a failed rules step stops it
 
     def test_a_failed_rules_step_stops_the_release_and_the_old_image_publishes_again(self):
-        for code in ("1", "3", "78", "None"):
+        for code in ("1", "2", "3", "78", "None"):
             out = self.rules(code)
             self.assertEqual(out.returncode, 1, code)
             self.assertIn("No process was changed", out.stdout)
@@ -719,10 +719,18 @@ class PublishRules(unittest.TestCase):
         record = json.loads(kept.keys[L.BACKEND])
         self.assertEqual((record["phase"], record["migrate_task"]), ("migrating", L.TASK))
 
-    def test_an_image_without_the_command_lets_the_release_go_on_with_a_notice(self):
+    def test_this_releases_image_without_the_command_stops_the_release(self):
         out = self.rules("2")
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("::notice::", out.stdout)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("::error::This release's image does not know publish-rules", out.stdout)
+        self.assertNotIn("::notice::", out.stdout)
+
+    def test_an_old_image_without_the_command_is_a_notice_in_either_phase(self):
+        for held in (L.mine("migrating", rules_back=self.OLD), L.mine("rolling", previous=L.PREV, rules_back=self.OLD)):
+            out = self.back(held, "2")
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn("::notice::", out.stdout)
+            self.assertIn(f"--task-definition {self.OLD} ", out.calls)
 
     def test_after_a_failed_roll_smoke_or_alarm_the_old_image_publishes_and_the_record_stays_rolling(self):
         held = L.mine("rolling", previous=L.PREV, rules_back=self.OLD)
