@@ -6,8 +6,8 @@
 # prepare (the cross-repo release lock and the order check, playbook §5.4; with event-routes the live event routes; the version; T356 S7: the tested image of
 # this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml; beside it
 # build-extra, the sandbox image, found by its content or built, only when the caller names extra-images), db-bootstrap (backend only;
-# a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, the rules with publish-rules, assets, the
-# rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
+# a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, the rules with publish-rules, assets,
+# with open-check the question whether new processes would open, the rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
 # check; then, always, the deployment record and the unlock; one job since REL-FAST-2; after it, in the same job since
 # T356 S7, the API client and the version tag after a clean release, and the notice).
 # Nobody deploys from a laptop.
@@ -84,6 +84,14 @@ on:
         default: false
       publish-rules:
         description: Run the image's command `publish-rules` as a one-off of the migrate task right after migrate, before any process changes; after a release that did not end well the old image runs it again before the put-back (T435). Needs migrate. Any exit code but 0 stops the release, 2 (the image has no such command) included; only the old image may answer 2, which means it has nothing to publish.
+        type: boolean
+        default: false
+      open-check:
+        description: Ask the backend, before the first roll and again once the new worker has replaced the old one, whether processes that start now would open (`app-run switch release-check`, a one-off of the worker family on the new image; T435). Exit 0 goes on; 3 (no), 6 (not compared in time), any other code and a task without one stop the release, 4 (closed by the switch) too unless open-check-allow-closed. A stop before the first roll changes no process; a later one puts every service back. Only for the backend image; needs migrate, not with assets. Refused before the build unless worker rolls alone in an order before every other backend service (onepeek-infra rollout_orders), the daemons at order 0 excepted.
+        type: boolean
+        default: false
+      open-check-allow-closed:
+        description: With open-check, go on when it answers 4, the switch is closed. Only for the release of the switch, whose new processes wait behind the closed door.
         type: boolean
         default: false
       event-routes:
@@ -361,6 +369,31 @@ jobs:
         run: |
           echo "::error::publish-rules needs migrate: true."
           exit 1
+      - name: open-check is only for the backend image, needs migrate (which registers its task) and excludes assets (whose minutes it takes)
+        if: ${{ inputs.open-check && (inputs.image != 'backend' || !inputs.migrate || inputs.assets) }}
+        run: |
+          echo "::error::open-check needs image: backend, migrate: true and no assets."
+          exit 1
+      - name: open-check needs worker alone in an order before every other backend service (taskdef/index.json; T435)
+        # Before the build, db-bootstrap and migrate; the release lock is held, so no infra apply changes the orders before
+        # the rollout reads them again. A dry run checks too: it only reads.
+        if: ${{ inputs.open-check && steps.order.outputs.skip != 'true' }}
+        run: |
+          aws s3 cp "s3://${NAME}-deploy/taskdef/index.json" index.json --only-show-errors
+          python3 - <<'PY'
+          import json
+          rolled = [e for e in json.load(open("index.json")).values() if e["image"] == "backend" and e["kind"] != "one-off"]
+          first = "infra's rollout_orders (onepeek-infra modules/aws/runtime) must be live first: worker before every other backend service."
+          worker = next((e["order"] for e in rolled if e["service"] == "worker"), None)
+          if worker is None:
+              raise SystemExit("::error::open-check: taskdef/index.json names no worker service of the backend; " + first)
+          # The daemons at order 0 are no processes behind the door; they may come before worker, never beside it.
+          wrong = sorted(e["service"] for e in rolled if e["service"] != "worker" and (
+              e["order"] == worker or (e["order"] < worker and (e["kind"], e["order"]) != ("daemon", 0))))
+          if wrong:
+              raise SystemExit("::error::open-check: rolled with or before worker (order %d): %s; %s" % (worker, ", ".join(wrong), first))
+          print("worker rolls alone at order %d, before every other backend service." % worker)
+          PY
       - name: Refuse at once a migrating release with no db-bootstrap role
         if: ${{ steps.order.outputs.skip != 'true' }}
         env:
@@ -772,7 +805,7 @@ jobs:
     needs: [prepare, build, build-extra, db-bootstrap]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && (needs.prepare.outputs.found == 'true' || needs.build.result == 'success') && (inputs.extra-images == '' || inputs.dry-run || needs.build-extra.result == 'success') && (!inputs.migrate || inputs.dry-run || needs.db-bootstrap.result == 'success') }}
     runs-on: onepeek-arm64-od
-    timeout-minutes: 160   # above the sum of its step limits (with the check before the notice, the notice and its record 1 each and the watch 20, T411; a named TIMEOUT_EXCEPTIONS entry): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
+    timeout-minutes: 160   # above the sum of its step limits (assets and open-check, T435, never run together; with the check before the notice, the notice and its record 1 each and the watch 20, T411; a named TIMEOUT_EXCEPTIONS entry): a hang ends as a failed step, so verify still rolls back (a job timeout is 'cancelled' and it would not)
     permissions:
       contents: read
       id-token: write
@@ -865,6 +898,7 @@ jobs:
           VERSION: "" # the version tag is added only on promotion to prod (playbook §5.2)
           DRY_RUN: ${{ inputs.dry-run }}
           PUBLISH_RULES: ${{ inputs.publish-rules }}
+          OPEN_CHECK: ${{ inputs.open-check }}
           LOCK_TOKEN: ${{ needs.prepare.outputs.token }}
         run: |
           . _gh/actions/release-lock/lock.sh
@@ -946,6 +980,13 @@ jobs:
               back=$(aws ecs register-task-definition --cli-input-json file://migrate-old.json --query taskDefinition.taskDefinitionArn --output text)
               echo "rules-back=${back}" >> "$GITHUB_OUTPUT"
             fi
+          fi
+          if [ "${OPEN_CHECK}" = "true" ]; then
+            # The new image as a one-off of worker, for the first open check (T435): no service ever runs this revision, so
+            # it is rendered as a one-off; the rollout renders and registers worker's own.
+            render worker one-off > worker-check.json
+            check=$(aws ecs register-task-definition --cli-input-json file://worker-check.json --query taskDefinition.taskDefinitionArn --output text)
+            echo "open-check=${check}" >> "$GITHUB_OUTPUT"
           fi
           arn=$(aws ecs register-task-definition --cli-input-json file://migrate.json --query taskDefinition.taskDefinitionArn --output text)
           echo "revision=${arn}" >> "$GITHUB_OUTPUT"
@@ -1169,6 +1210,51 @@ jobs:
           print("services=" + json.dumps([s for g in groups for s in g]))
           print("daemon-tags=" + json.dumps({s: v for s, v in daemon_tags.items() if s not in skipped}))
           PY
+      - name: Would a process that starts now open? Asked before anything is rolled (open-check; T435)
+        # Before the gateway routes and the record, so a stop here changes no process and finish puts nothing back.
+        id: open
+        if: ${{ inputs.open-check }}
+        timeout-minutes: 8   # about 4 min to place, pull and boot, seconds of work, and the polls; never beside assets (15)
+        env:
+          REVISION: ${{ steps.migrate.outputs.open-check }}
+          SERVICES: ${{ steps.index.outputs.services }}
+          ALLOW_CLOSED: ${{ inputs.open-check-allow-closed }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          case "${SERVICES}" in
+            *'"worker"'*) ;;
+            *) echo "::error::open-check asks again once worker has rolled, but this release does not roll worker (${SERVICES})."; exit 1 ;;
+          esac
+          if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: switch release-check would run before the first roll and after worker's."; exit 0; fi
+          # The rollout reads the same function for its second question.
+          cat > open-check.sh <<'SH'
+          open_check() {  # open_check <worker revision> [seconds the command may wait]: 0 when the release may go on
+            # The exit code is the answer, never the log. The command only reads and ends by itself, so the lock record does
+            # not name the task and a lost run leaves nothing behind. No launch settings, as migrate: the cluster's machines.
+            local command='"switch","release-check"' task code
+            if [ -n "${2:-}" ]; then command="${command},\"--wait-seconds\",\"$2\""; fi
+            task=$(aws ecs run-task --cluster "${NAME}" --task-definition "$1" --started-by "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-open" \
+              --overrides "{\"containerOverrides\":[{\"name\":\"worker\",\"command\":[${command}]}]}" --query 'tasks[0].taskArn' --output text) || task=""
+            if [ -z "${task}" ] || [ "${task}" = "None" ]; then echo "::error::run-task started no release-check task."; return 1; fi
+            echo "Started release-check (${task##*/}, ${1##*/}); waiting."
+            if ! aws ecs wait tasks-stopped --cluster "${NAME}" --tasks "${task}"; then echo "::error::release-check (${task##*/}) has not stopped."; return 1; fi
+            code=$(aws ecs describe-tasks --cluster "${NAME}" --tasks "${task}" --query "tasks[0].containers[?name=='worker'].exitCode | [0]" --output text) || code=""
+            case "${code}" in
+              0) echo "release-check: open."; return 0 ;;
+              3) echo "::error::release-check: no (exit code 3). A store is behind after a restore, or the last round of worker is too old." ;;
+              4) # asked first: the switch is closed, so new processes wait behind the door and are healthy
+                if [ "${ALLOW_CLOSED}" = "true" ]; then echo "::notice::release-check: closed by the switch (exit code 4), which open-check-allow-closed lets pass."; return 0; fi
+                echo "::error::release-check: closed by the switch (exit code 4). Only the release of the switch may go on (open-check-allow-closed)." ;;
+              6) echo "::error::release-check: the new worker has not compared the databases in time (exit code 6)." ;;
+              ""|None) echo "::error::release-check gave no exit code: the task never started, or its state could not be read." ;;
+              *) echo "::error::release-check could not answer (exit code ${code})." ;;
+            esac
+            echo "The reason is in worker's log, task ${task##*/}."
+            return 1
+          }
+          SH
+          . ./open-check.sh
+          if ! open_check "${REVISION}"; then echo "::error::The release stops here. No process was changed."; exit 1; fi
       - name: The gateway routes (backend only, additive within a release; the gateway reloads within 30 s)
         timeout-minutes: 5
         if: ${{ inputs.image == 'backend' && !inputs.dry-run }}
@@ -1244,6 +1330,8 @@ jobs:
           SIGNING_KEY: ${{ inputs.signing-key }}
           VERSION: "" # the version tag is added only on promotion to prod (playbook §5.2)
           ORDERS: ${{ steps.index.outputs.groups }}
+          OPEN_CHECK: ${{ inputs.open-check }}
+          ALLOW_CLOSED: ${{ inputs.open-check-allow-closed }}
           DAEMON_TAGS: ${{ steps.index.outputs.daemon-tags }}
           ALLOW_DROP: ${{ inputs.allow-drop }}
           DRY_RUN: ${{ inputs.dry-run }}
@@ -1333,20 +1421,28 @@ jobs:
                   json.dump(doc, open(path, "w"))'
           if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: rendered ${count} task definitions; signature verified."; exit 0; fi
           expected=""   # every order's services and revisions, for the watch step (finish-when healthy)
+          if [ "${OPEN_CHECK:-}" = "true" ]; then . ./open-check.sh; fi
           roll_end=$((SECONDS + 2400))   # every order together within 40 minutes (the step's limit is 45), each at most 25 (F661)
           while read -r group <&3; do
+            worker=""   # its new revision, in the order that holds it
             expect=""   # <service>=<the revision just registered>, what rollout_wait checks each service runs
             for svc in ${group}; do
               arn=$(aws ecs register-task-definition --cli-input-json "file://td-${svc}.json" --query taskDefinition.taskDefinitionArn --output text)
               aws ecs update-service --cluster "${NAME}" --service "${svc}" --task-definition "${arn}" >/dev/null
               echo "${svc} -> ${arn##*/}"
               expect="${expect} ${svc}=${arn}"
+              if [ "${svc}" = "worker" ]; then worker="${arn}"; fi
             done
             expected="${expected}${expect}"
             cap=$((roll_end - SECONDS)); if [ "${cap}" -gt 1500 ]; then cap=1500; fi; if [ "${cap}" -lt 60 ]; then cap=60; fi
             # shellcheck disable=SC2086
             if ! rollout_wait "${cap}" ${expect}; then
               echo "::error::The order ${group} did not become stable (its rollout state and events are above)."; exit 1
+            fi
+            # Always asked, also when the first answer was "closed": the old worker is gone, so only the new one can have
+            # compared the databases since (T435). Its minutes count within the 40; a hang ends as a failed step.
+            if [ "${OPEN_CHECK:-}" = "true" ] && [ -n "${worker}" ] && ! open_check "${worker}" 180; then
+              echo "::error::The rollout stops after worker: a service rolled now may not open. Every service is put back."; exit 1
             fi
           done 3< groups.txt
           echo "expected=${expected# }" >> "$GITHUB_OUTPUT"

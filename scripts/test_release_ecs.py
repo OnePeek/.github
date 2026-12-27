@@ -55,6 +55,13 @@ def step_value(expr: str, ok: bool, inputs: dict, outcomes: dict, outputs: dict 
     return eval(e, {"__builtins__": {}})  # noqa: S307  (the workflow's own expressions, in a test)
 
 
+def limits_of(job: str) -> int:
+    """The minutes a job's steps may take together: prepare refuses open-check with assets, so of those two only the longer counts."""
+    steps = RELEASE["jobs"][job]["steps"]
+    either = [s["timeout-minutes"] for s in steps if s.get("if") in ("${{ inputs.assets }}", "${{ inputs.open-check }}")]
+    return sum(s.get("timeout-minutes", 0) for s in steps) - (sum(either) - max(either, default=0))
+
+
 def needs_of(job: str) -> list[str]:
     n = RELEASE["jobs"][job].get("needs", [])
     return [n] if isinstance(n, str) else n
@@ -829,6 +836,195 @@ class PublishRules(unittest.TestCase):
         st = step_of("prepare", "publish-rules needs migrate")
         self.assertTrue(step_condition(st["if"], True, {"publish-rules": True, "migrate": False}, {}))
         self.assertFalse(step_condition(st["if"], True, {"publish-rules": True, "migrate": True}, {}))
+        self.assertEqual(run_step(st["run"], "")[0].returncode, 1)
+
+
+class OpenCheck(unittest.TestCase):
+    """T435: with open-check the release asks `app-run switch release-check` (backend LLD 2 Access, 3.8) before the first
+    roll, and again once the new worker has replaced the old one; only the exit code answers."""
+
+    FIRST, ROLL = "Would a process that starts now open?", "Verify, render, register and update each order"
+    ORDERS = "open-check needs worker alone"
+    REVISION = "arn:aws:ecs:ap-south-1:111111111111:task-definition/onepeek-preprod-worker:7"
+    ONCE = '"command":["switch","release-check"]'
+    WAITING = '"command":["switch","release-check","--wait-seconds","180"]'
+    FUNCTION = step("deploy", FIRST).split("<<'SH'\n", 1)[1].split("\nSH\n", 1)[0] + "\n"
+    STOPS = {"1": "could not answer (exit code 1)", "2": "could not answer (exit code 2)", "3": "no (exit code 3)",
+             "5": "could not answer (exit code 5)", "6": "in time (exit code 6)", "78": "could not answer (exit code 78)",
+             "None": "gave no exit code", "": "gave no exit code"}  # fmt: skip
+
+    def first(self, code: str = "0", **extra: str):
+        return L.run(step("deploy", self.FIRST), **{
+            "REVISION": self.REVISION, "SERVICES": '["pgbouncer", "worker", "api"]', "ALLOW_CLOSED": "false", "DRY_RUN": "false",
+            "AWS_RUN_TASK": L.TASK, "AWS_DESCRIBE_TASKS": code, **extra})  # fmt: skip
+
+    def roll(self, code: str = "0", task: str = "echo arn:task/t1", wait: str = "exit 0", **extra: str):
+        """Every order becomes stable at once; returns the result and the updates and one-offs in the order they came."""
+        aws = f"""case "$*" in
+*"s3 cp"*) echo '{{"family": "f", "containerDefinitions": [{{"name": "c"}}]}}';;
+*register-task-definition*) echo arn:td/f:1;;
+*run-task*) {task};;
+*tasks-stopped*) {wait};;
+*describe-tasks*) echo "{code}";;
+""" + DESCRIBE + """
+esac"""
+        out, calls, _ = run_step(step("deploy", self.ROLL), aws, {
+            "IMAGE_REF": REF, "SIGNING_KEY": "k", "DRY_RUN": "false", "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "1",
+            "ORDERS": '[["pgbouncer"], ["worker"], ["api", "scheduler"]]', "OPEN_CHECK": "true", "ALLOW_CLOSED": "false", **extra},
+            files={"ds.py": DESCRIBE_PY, "open-check.sh": self.FUNCTION})  # fmt: skip
+        seen = ["check" if " run-task " in line else line.split("--service ", 1)[1].split()[0]
+                for line in calls.splitlines() if " run-task " in line or " update-service " in line]
+        return out, seen, calls
+
+    def test_open_goes_on_both_times(self):
+        out = self.first()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        run_task = next(line for line in out.calls.splitlines() if "run-task" in line)
+        self.assertIn(f"--task-definition {self.REVISION} ", run_task)
+        self.assertIn(self.ONCE, run_task)
+        self.assertIn("containers[?name=='worker'].exitCode", out.calls)   # a sidecar's code is no answer
+        out, seen, calls = self.roll()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(seen, ["pgbouncer", "worker", "check", "api", "scheduler"])
+        self.assertIn(self.WAITING, calls)
+        self.assertIn("--task-definition arn:td/f:1 ", next(line for line in calls.splitlines() if "run-task" in line))
+
+    def test_the_second_question_comes_after_worker_is_stable(self):
+        _, _, calls = self.roll()
+        lines = calls.splitlines()
+        poll = max(i for i, line in enumerate(lines) if "--services worker --output json" in line)
+        self.assertLess(poll, next(i for i, line in enumerate(lines) if "run-task" in line))
+        _, seen, _ = self.roll(ROLLOUT='[[["PRIMARY", "f:1", "FAILED", 0, 1]]]', ORDERS='[["worker"], ["api"]]')
+        self.assertEqual(seen, ["worker"])   # a worker that did not become stable is not asked about
+
+    def test_worker_in_the_last_order_is_asked_about_too(self):
+        out, seen, _ = self.roll("3", ORDERS='[["pgbouncer"], ["worker"]]')
+        self.assertEqual((out.returncode, seen), (1, ["pgbouncer", "worker", "check"]))
+
+    def test_every_other_answer_stops_the_release_both_times(self):
+        for allow in ("false", "true"):   # the second input lets only a closed switch pass
+            for code, words in self.STOPS.items():
+                out = self.first(code, ALLOW_CLOSED=allow)
+                self.assertEqual(out.returncode, 1, (code, allow))
+                self.assertIn(words, out.stdout)
+                self.assertIn("No process was changed", out.stdout)
+                self.assertNotIn("update-service", out.calls)
+                out, seen, _ = self.roll(code, ALLOW_CLOSED=allow)
+                self.assertEqual((out.returncode, seen), (1, ["pgbouncer", "worker", "check"]), (code, allow))
+                self.assertIn(words, out.stdout)
+                self.assertIn("Every service is put back", out.stdout)
+
+    def test_closed_by_the_switch_goes_on_only_where_the_second_input_allows_it(self):
+        out = self.first("4")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("closed by the switch (exit code 4)", out.stdout)
+        out, seen, _ = self.roll("4")
+        self.assertEqual((out.returncode, seen), (1, ["pgbouncer", "worker", "check"]))
+        out = self.first("4", ALLOW_CLOSED="true")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("::notice::", out.stdout)
+        out, seen, _ = self.roll("4", ALLOW_CLOSED="true")
+        self.assertEqual((out.returncode, seen), (0, ["pgbouncer", "worker", "check", "api", "scheduler"]), out.stdout + out.stderr)
+
+    def test_a_task_that_never_started_or_never_stopped_stops_the_release(self):
+        for fail in ({"FAIL_RUN_TASK": "AccessDenied"}, {"AWS_RUN_TASK": "None"}, {"FAIL_WAIT": "Max attempts exceeded"},
+                     {"FAIL_DESCRIBE_TASKS": "ThrottlingException"}):
+            self.assertEqual(self.first(**fail).returncode, 1, fail)
+        for fail in ({"task": "exit 254"}, {"task": "echo None"}, {"wait": "exit 255"}):
+            out, seen, _ = self.roll(**fail)
+            self.assertEqual((out.returncode, seen), (1, ["pgbouncer", "worker", "check"]), fail)
+
+    def test_the_log_is_never_the_answer(self):
+        self.assertNotIn("aws logs", self.FUNCTION)
+        self.assertEqual(self.first("3", AWS_GET_LOG_EVENTS='{"outcome": "done"}').returncode, 1)
+
+    def test_a_stop_before_the_first_roll_puts_nothing_back_and_a_later_one_everything(self):
+        steps = RELEASE["jobs"]["deploy"]["steps"]
+        ids = [s.get("id") for s in steps]
+        self.assertLess(ids.index("rules"), ids.index("open"))
+        self.assertLess(ids.index("index"), ids.index("open"))
+        routes = next(i for i, s in enumerate(steps) if s.get("name", "").startswith("The gateway routes"))
+        self.assertLess(ids.index("open"), routes)
+        self.assertLess(routes, ids.index("previous"))
+        self.assertNotIn("if", steps[ids.index("previous")])   # so a failed check stops it
+        self.assertNotIn("continue-on-error", steps[ids.index("open")])
+        verify = RELEASE["jobs"]["finish"]["env"]["VERIFY_RUNS"].replace("needs.deploy.result", "'failure'")
+        for previous, runs in (("", False), ('{"worker": "td:1"}', True)):
+            self.assertEqual(step_condition(verify, False, {"dry-run": False}, {}, {"previous": previous}), runs)
+
+    def test_the_put_back_does_not_ask_about_the_check(self):
+        for s in RELEASE["jobs"]["finish"]["steps"]:
+            self.assertNotIn("open-check", json.dumps(s), s.get("name"))
+            self.assertNotIn("open_check", json.dumps(s), s.get("name"))
+
+    def test_a_release_that_does_not_roll_worker_is_refused(self):
+        out = self.first(SERVICES='["api", "worker-two"]')
+        self.assertEqual((out.returncode, out.calls), (1, ""))
+
+    def migrate(self, on: str):
+        return Migrate().migrate(OPEN_CHECK=on, AWS_REGISTER_TASK_DEFINITION="",
+                                 AWS_CP='{"family": "onepeek-preprod-worker", "containerDefinitions": [{"name": "worker"}]}')
+
+    def test_the_new_image_is_asked_not_the_live_one(self):
+        out = self.migrate("true")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("/taskdef/worker.json", out.calls)
+        self.assertEqual([line.split("=")[0] for line in out.output.splitlines()], ["open-check", "revision"])
+        self.assertEqual(step_of("deploy", self.FIRST)["env"]["REVISION"], "${{ steps.migrate.outputs.open-check }}")
+
+    def test_off_by_default_nothing_differs(self):
+        declared = yaml.safe_load(TEXT)[True]["workflow_call"]["inputs"]
+        for name in ("open-check", "open-check-allow-closed"):
+            self.assertIs(declared[name]["default"], False)
+        self.assertEqual(step_of("deploy", self.FIRST)["if"], "${{ inputs.open-check }}")
+        out = self.migrate("false")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("/taskdef/worker.json", out.calls)
+        self.assertEqual(out.calls.count("register-task-definition"), 1)
+        out, seen, _ = self.roll("3", OPEN_CHECK="false")
+        self.assertEqual((out.returncode, seen), (0, ["pgbouncer", "worker", "api", "scheduler"]), out.stdout + out.stderr)
+
+    def test_a_dry_run_says_what_would_run_and_runs_nothing(self):
+        out = self.first(DRY_RUN="true")
+        self.assertEqual((out.returncode, out.calls), (0, ""))
+        self.assertIn("release-check", out.stdout)
+
+    def orders(self, index: dict | None = None, aws: str = "", **orders: int):
+        """INDEX with these orders, as infra publishes it, through the refusal in prepare."""
+        index = {f: {**e, "order": orders.get(e["service"], e["order"])} for f, e in INDEX.items()} if index is None else index
+        stub = aws or f"""case "$*" in *"taskdef/index.json"*) echo '{json.dumps(index)}' > index.json;; esac"""
+        return run_step(step("prepare", self.ORDERS), stub)[0]
+
+    def test_worker_alone_and_first_passes_with_the_daemons_at_0_before_it(self):
+        out = self.orders(worker=1, api=2)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_worker_beside_or_behind_another_service_is_refused_by_name(self):
+        # The first case is infra's rollout_orders = {}: every service at order 1.
+        for orders, named in (({}, "api"), ({"worker": 2}, "api"), ({"worker": 0, "api": 2}, "pgbouncer, valkey"),
+                              ({"worker": 2, "api": 3, "valkey": 1}, "valkey")):
+            out = self.orders(**orders)
+            self.assertEqual(out.returncode, 1, orders)
+            self.assertRegex(out.stderr, rf"::error::open-check: rolled with or before worker \(order \d\): {named}; infra's rollout_orders .* must be live first")
+
+    def test_an_index_without_worker_or_unreadable_is_refused(self):
+        out = self.orders(index={})
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("names no worker service", out.stderr)
+        self.assertNotEqual(self.orders(aws="exit 254").returncode, 0)
+
+    def test_the_orders_are_checked_in_prepare_only_with_open_check(self):
+        st = step_of("prepare", self.ORDERS)
+        for on, skip, runs in ((True, "false", True), (False, "false", False), (True, "true", False)):
+            expr = st["if"].replace("steps.order.outputs.skip", repr(skip))
+            self.assertEqual(step_condition(expr, True, {"open-check": on}, {}), runs, (on, skip))
+
+    def test_it_is_refused_for_another_image_without_migrate_or_with_assets(self):
+        st = step_of("prepare", "open-check is only for the backend image")
+        good = {"open-check": True, "image": "backend", "migrate": True, "assets": False}
+        for change, refused in (({}, False), ({"image": "web"}, True), ({"migrate": False}, True), ({"assets": True}, True),
+                                ({"open-check": False, "image": "web", "migrate": False, "assets": True}, False)):
+            self.assertEqual(step_condition(st["if"], True, {**good, **change}, {}), refused, change)
         self.assertEqual(run_step(st["run"], "")[0].returncode, 1)
 
 
@@ -1611,7 +1807,7 @@ class StableWait(unittest.TestCase):
         self.assertIn("roll_end=$((SECONDS + 2400))", roll["run"])
         self.assertIn('if [ "${cap}" -gt 1500 ]; then cap=1500; fi', roll["run"])
         deploy = RELEASE["jobs"]["deploy"]
-        self.assertGreater(deploy["timeout-minutes"], sum(s.get("timeout-minutes", 0) for s in deploy["steps"]))
+        self.assertGreater(deploy["timeout-minutes"], limits_of("deploy"))
         verify = RELEASE["jobs"]["finish"]
         # RV-111 N1: at least 10 minutes over the step limits, for the steps with no limit of their own.
         self.assertGreaterEqual(verify["timeout-minutes"], sum(s.get("timeout-minutes", 0) for s in verify["steps"]) + 10)
@@ -2569,7 +2765,7 @@ class JobGraph(unittest.TestCase):
         for s in job["steps"]:
             if "run" in s and not s.get("name", "").startswith("This run attempt holds"):
                 self.assertIn("timeout-minutes", s, s.get("name"))
-        self.assertGreater(job["timeout-minutes"], sum(s.get("timeout-minutes", 0) for s in job["steps"]))
+        self.assertGreater(job["timeout-minutes"], limits_of("deploy"))
 
     def test_no_step_gating_a_change_runs_after_a_failure(self):
         # No always() or cancelled() in the build, deploy or verify steps before the rollback, so the lock-attempt
@@ -2613,8 +2809,7 @@ class JobGraph(unittest.TestCase):
         self.assertEqual(limit("finish", lambda s: s.get("id") == "watch"), 8)
         for name, job in RELEASE["jobs"].items():
             if "steps" in job:
-                total = sum(s.get("timeout-minutes", 0) for s in job["steps"])
-                self.assertGreaterEqual(job["timeout-minutes"], total, name)
+                self.assertGreaterEqual(job["timeout-minutes"], limits_of(name), name)
 
     def test_the_deploy_steps_are_in_stage_order(self):
         names = [s.get("name", "") for s in RELEASE["jobs"]["deploy"]["steps"]]
