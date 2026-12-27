@@ -6,7 +6,7 @@
 # prepare (the cross-repo release lock and the order check, playbook §5.4; the version; T356 S7: the tested image of
 # this tree, tree-<tree sha>, verified), build (only when no verified image: build-image.yml; beside it
 # build-extra, the sandbox image, found by its content or built, only when the caller names extra-images), db-bootstrap (backend only;
-# a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, assets, the
+# a call of infra's reusable workflow under its own role, so it stays a job of its own), deploy (migrate, the rules with publish-rules, assets, the
 # rollout, the ops registration), finish (verify: smoke, one deploy-alarm check, and the rollback on a failed rollout, smoke or
 # check; then, always, the deployment record and the unlock; one job since REL-FAST-2; after it, in the same job since
 # T356 S7, the API client and the version tag after a clean release, and the notice).
@@ -80,6 +80,10 @@ on:
         default: parse
       migrate:
         description: Run the migrate task before the rollout (backend only).
+        type: boolean
+        default: false
+      publish-rules:
+        description: Run the image's command `publish-rules` as a one-off of the migrate task right after migrate, before any process changes; after a release that did not end well the old image runs it again before the put-back (T435). Needs migrate. Its exit code 2 means only that the image has no such command, and the release goes on; any other code but 0 stops it.
         type: boolean
         default: false
       assets:
@@ -323,6 +327,11 @@ jobs:
             esac
           done
           echo "skip=${skip}" >> "$GITHUB_OUTPUT"
+      - name: publish-rules needs migrate (it runs as a one-off of the migrate task)
+        if: ${{ inputs.publish-rules && !inputs.migrate }}
+        run: |
+          echo "::error::publish-rules needs migrate: true."
+          exit 1
       - name: Refuse at once a migrating release with no db-bootstrap role
         if: ${{ steps.order.outputs.skip != 'true' }}
         env:
@@ -829,12 +838,14 @@ jobs:
           "${RUNNER_TEMP}/tools/bin/pip" install --quiet pyyaml==6.0.3 uv==0.12.0
           echo "${RUNNER_TEMP}/tools/bin" >> "$GITHUB_PATH"
       - name: Verify, render, register and run the migrate task (the running version is untouched on failure)
+        id: migrate
         if: ${{ inputs.migrate }}
         timeout-minutes: 15
         env:
           SIGNING_KEY: ${{ inputs.signing-key }}
           VERSION: "" # the version tag is added only on promotion to prod (playbook §5.2)
           DRY_RUN: ${{ inputs.dry-run }}
+          PUBLISH_RULES: ${{ inputs.publish-rules }}
           LOCK_TOKEN: ${{ needs.prepare.outputs.token }}
         run: |
           . _gh/actions/release-lock/lock.sh
@@ -904,7 +915,21 @@ jobs:
           cosign verify --experimental-oci11 --insecure-ignore-tlog=true --key "${SIGNING_KEY}" "${IMAGE_REF}" >/dev/null
           render migrate one-off > migrate.json
           if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: migrate renders and its signature verifies."; exit 0; fi
+          if [ "${PUBLISH_RULES}" = "true" ]; then
+            # The same template with the image the live worker runs, for finish to publish the old rules again (T435).
+            # Registered first, so that the family's newest revision stays this release's.
+            td=$(aws ecs describe-services --cluster "${NAME}" --services worker --query "services[?status=='ACTIVE'].taskDefinition | [0]" --output text)
+            if [ -n "${td}" ] && [ "${td}" != "None" ]; then   # none: this release deploys the first worker
+              old=$(aws ecs describe-task-definition --task-definition "${td}" --include TAGS --output text \
+                --query "[taskDefinition.containerDefinitions[?name=='worker'].image | [0], tags[?key=='commit'].value | [0]]")
+              read -r old_image old_commit <<< "${old}"
+              IMAGE_REF="${old_image}" COMMIT="${old_commit}" render migrate one-off > migrate-old.json
+              back=$(aws ecs register-task-definition --cli-input-json file://migrate-old.json --query taskDefinition.taskDefinitionArn --output text)
+              echo "rules-back=${back}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
           arn=$(aws ecs register-task-definition --cli-input-json file://migrate.json --query taskDefinition.taskDefinitionArn --output text)
+          echo "revision=${arn}" >> "$GITHUB_OUTPUT"
           # Phase migrating, with no ARN yet, before run-task (playbook §5.4a "Rollback on cancel"): a key whose run is lost
           # here is never taken over while a task started by <run id>-<run attempt> has not stopped. A failed write means
           # this run has lost the key: it stops and changes nothing more.
@@ -926,17 +951,33 @@ jobs:
             else
               echo "::error::migrate exited ${code}. The running version is untouched."
             fi
-            # migrate logs with awslogs to /onepeek/<env>/one-off, which this role may read (aws-stack §16 "One-off tasks").
             echo "migrate task ${task##*/}: exit code ${code}"
-            aws ecs describe-tasks --cluster "${NAME}" --tasks "${task}" \
-              --query 'tasks[0].{stopCode:stopCode,stoppedReason:stoppedReason,containerReason:containers[0].reason,lastStatus:lastStatus}' --output json
-            log_group="/onepeek/${ENVIRONMENT}/one-off"
-            log_stream="migrate/migrate/${task##*/}"   # awslogs: <stream prefix>/<container name>/<task id>
-            echo "Output of migrate (${log_group}, ${log_stream}):"
-            aws logs get-log-events --log-group-name "${log_group}" --log-stream-name "${log_stream}" --limit 200 \
-              --query 'events[].[message]' --output text || echo "No output could be read: the container may never have started."
+            lock_task_output "${task}"
             exit 1
           fi
+      - name: A fresh role session for the rules step and the steps up to the record (F668)
+        # No limit of its own, like the job's first session: the step limits already fill the job's 160 minutes.
+        if: ${{ inputs.publish-rules && !inputs.dry-run }}
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ inputs.role-to-assume }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: ${{ github.event.repository.name }}-${{ github.run_id }}
+      - name: Publish this release's rules (after migrate, before any process changes; T435)
+        id: rules
+        if: ${{ inputs.publish-rules }}
+        timeout-minutes: 5   # the command ends within 60 s; 160 minutes, the most this machine lives, leave no more
+        env:
+          REVISION: ${{ steps.migrate.outputs.revision }}
+          RULES_BACK: ${{ steps.migrate.outputs.rules-back }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          LOCK_TOKEN: ${{ needs.prepare.outputs.token }}
+        run: |
+          if [ "${DRY_RUN}" = "true" ]; then echo "Dry run: migrate's revision would run once more with the command publish-rules."; exit 0; fi
+          . _gh/actions/release-lock/lock.sh
+          # In the record, not in a job output: finish needs it when this machine is lost too.
+          if [ -n "${RULES_BACK}" ]; then lock_write_phase locked "{\"rules_back\": \"${RULES_BACK}\"}" || exit 1; fi
+          if ! lock_publish_rules "${REVISION}" migrating; then echo "::error::The release stops here. No process was changed."; exit 1; fi
       - name: Copy /app/dist/assets to web-assets/sha-<12>/ (never overwrite) and prune old folders
         if: ${{ inputs.assets }}
         timeout-minutes: 15
@@ -1534,9 +1575,9 @@ jobs:
     runs-on: onepeek-arm64-od
     # Above the sum of its step limits: the verify steps 10 + 5 + 10 + 8 + 8 + 2 + 25 = 68 (the delivery probe 8, T230),
     # the deployment record 10 and the unlock 40 (migrate wait 15, put-back 20), the API client 1 + 2 + 6 + 3 = 12, the
-    # tag 1 and the notice 1 + 1 = 2 (T356 S7), the lock's code 3 and the growth guard 1 + 1 = 2 (T411), with 12 minutes for the short steps that have no limit of their own
+    # tag 1 and the notice 1 + 1 = 2 (T356 S7), the lock's code 3 and the growth guard 1 + 1 = 2 (T411), the old rules 1 + 10 = 11 (T435), with 11 minutes for the short steps that have no limit of their own
     # (RV-111 N1). A named TIMEOUT_EXCEPTIONS entry (playbook §5.4a).
-    timeout-minutes: 150
+    timeout-minutes: 160
     permissions:
       contents: write # the version tag step (REL-AUTOTAG)
       id-token: write
@@ -1750,6 +1791,26 @@ jobs:
           alarms=$(poll --state-value ALARM)
           if [ -n "${alarms}" ]; then echo "::error::Deploy alarms firing: ${alarms}"; exit 1; fi
           echo "No deploy alarm firing."
+      - name: A fresh role session for the old rules (F668)
+        if: ${{ always() && inputs.publish-rules && !inputs.dry-run && steps.guard.outcome == 'success' && needs.deploy.result != 'skipped' && (cancelled() || steps.watch.outcome != 'success') }}
+        timeout-minutes: 1
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ inputs.role-to-assume }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: ${{ github.event.repository.name }}-${{ github.run_id }}
+      - name: The old image publishes its rules again, before the services go back (T435)
+        # Whenever this release's rules step started and the release did not end well, a cancelled run included. No step
+        # after it asks for its result: the put-back runs whatever happens here.
+        id: rules-back
+        if: ${{ always() && inputs.publish-rules && !inputs.dry-run && steps.guard.outcome == 'success' && needs.deploy.result != 'skipped' && (cancelled() || steps.watch.outcome != 'success') }}
+        timeout-minutes: 10
+        env:
+          LOCK_TOKEN: ${{ needs.prepare.outputs.token }}
+          LOCK_MIGRATE_WAIT_SECONDS: "120"   # for this release's own rules task, if it still runs: twice its own limit
+        run: |
+          . _gh/actions/release-lock/lock.sh
+          if ! lock_rules_back; then echo "::error::The old rules are not published again: graph work may wait until publish-rules has run. The services are put back all the same."; exit 1; fi
       - name: A fresh role session for the rollback (F668)
         # The checks before it may take 29 minutes and the put-back 25: past the role's 1-hour session. Same role, via OIDC;
         # it runs exactly when the rollback runs, and if it fails the rollback still runs on the first session.

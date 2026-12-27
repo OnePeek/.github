@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import yaml
@@ -641,6 +642,186 @@ class Migrate(unittest.TestCase):
 
     def test_the_text_no_longer_says_json_file(self):
         self.assertNotIn("json-file", self.script)
+
+
+class PublishRules(unittest.TestCase):
+    """T435, the case table of plan D3: the new image publishes its rules after migrate and before any process changes;
+    after a release that did not end well the old image does it again, and the put-back runs whatever that step does."""
+
+    NEW, OLD = (f"arn:aws:ecs:ap-south-1:111111111111:task-definition/onepeek-preprod-migrate:{n}" for n in (9, 8))
+    RUNNING, STOPPED = (L.tasks((L.TASK, L.MIGRATE_TD, state)) for state in ("RUNNING", "STOPPED"))
+    COMMAND = '"command":["publish-rules"]'
+    ON = {"publish-rules": True, "dry-run": False}
+
+    def rules(self, code: str = "0", **extra: str):
+        return L.run(step("deploy", "Publish this release's rules"), keys={L.BACKEND: L.mine()}, **{
+            "LOCK_TOKEN": L.TOKEN, "REVISION": self.NEW, "RULES_BACK": self.OLD, "DRY_RUN": "false",
+            "AWS_RUN_TASK": L.TASK, "AWS_DESCRIBE_TASKS": code, "AWS_GET_LOG_EVENTS": "the rules line", **extra})  # fmt: skip
+
+    def back(self, held: str, *describe: str, **extra: str):
+        return L.run(step("finish", "The old image publishes its rules again"), keys={L.BACKEND: held}, **{
+            "LOCK_TOKEN": L.TOKEN, "AWS_RUN_TASK": L.TASK, "SEQ_DESCRIBE_TASKS": json.dumps(describe or ["0"]), **extra})
+
+    def finish(self, held: str, **extra: str):
+        return L.run(L.FINISH, keys={L.BACKEND: held}, LOCK_TOKEN=L.TOKEN, GH_TOKEN="gh", **extra)
+
+    def phases(self, out) -> list:
+        records = [json.loads(line.split(" ", 1)[1]) for line in out.puts.splitlines()]
+        return [(r["phase"], r.get("migrate_task") or r.get("rules_task")) for r in records]
+
+    def put_back(self, held: str):
+        """The put-back of the services right after, from the record the rules step left."""
+        out = self.finish(held, AWS_DESCRIBE_TASKS=self.STOPPED)
+        for svc, td in L.PREV.items():
+            self.assertIn(f"--service {svc} --task-definition {td}", out.calls)
+        return out
+
+    def test_a_normal_release_publishes_with_the_new_revision_under_the_lock(self):
+        out = self.rules()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        run_task = next(line for line in out.calls.splitlines() if "run-task" in line)
+        self.assertIn(f"--task-definition {self.NEW} ", run_task)
+        self.assertIn(self.COMMAND, run_task)
+        self.assertEqual(self.phases(out), [("locked", None), ("migrating", None), ("migrating", L.TASK), ("locked", None)])
+        self.assertEqual(json.loads(out.keys[L.BACKEND])["rules_back"], self.OLD)
+
+    def test_it_runs_after_migrate_and_before_any_process_changes(self):
+        ids = [s.get("id") for s in RELEASE["jobs"]["deploy"]["steps"]]
+        self.assertEqual(ids.index("rules"), ids.index("migrate") + 2)   # between them only its role session
+        self.assertLess(ids.index("rules"), ids.index("previous"))
+        self.assertNotIn("if", step_of("deploy", "Record every service's"))   # so a failed rules step stops it
+
+    def test_a_failed_rules_step_stops_the_release_and_the_old_image_publishes_again(self):
+        for code in ("1", "3", "78", "None"):
+            out = self.rules(code)
+            self.assertEqual(out.returncode, 1, code)
+            self.assertIn("No process was changed", out.stdout)
+            self.assertIn("the rules line", out.stdout)
+            again = self.back(out.keys[L.BACKEND])
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertIn(f"--task-definition {self.OLD} ", again.calls)
+            self.assertIn(self.COMMAND, again.calls)
+            self.assertEqual(self.finish(again.keys[L.BACKEND]).keys, {})
+
+    def test_a_hanging_rules_step_stops_the_release_and_keeps_the_key_while_it_runs(self):
+        out = self.rules(FAIL_WAIT="Max attempts exceeded")   # as when the step limit kills it: nothing after the wait runs
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(self.phases(out)[-1], ("migrating", L.TASK))
+        # It has stopped by the time finish runs; then one that never stops: the old rules go out, the key stays.
+        ended = self.back(out.keys[L.BACKEND], self.STOPPED, "0")
+        self.assertIn(f"--task-definition {self.OLD} ", ended.calls)
+        self.assertEqual(self.finish(ended.keys[L.BACKEND]).keys, {})
+        hung = self.back(out.keys[L.BACKEND], self.RUNNING, self.RUNNING, self.RUNNING, self.RUNNING, self.RUNNING, LOCK_MIGRATE_WAIT_SECONDS="0")
+        self.assertIn("::warning::", hung.stdout)
+        self.assertIn(f"--task-definition {self.OLD} ", hung.calls)
+        kept = self.finish(hung.keys[L.BACKEND], AWS_DESCRIBE_TASKS=self.RUNNING)
+        self.assertEqual(kept.returncode, 1)
+        record = json.loads(kept.keys[L.BACKEND])
+        self.assertEqual((record["phase"], record["migrate_task"]), ("migrating", L.TASK))
+
+    def test_an_image_without_the_command_lets_the_release_go_on_with_a_notice(self):
+        out = self.rules("2")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("::notice::", out.stdout)
+
+    def test_after_a_failed_roll_smoke_or_alarm_the_old_image_publishes_and_the_record_stays_rolling(self):
+        held = L.mine("rolling", previous=L.PREV, rules_back=self.OLD)
+        for code in ("0", "2"):   # 2: the first release with the command, whose old image does not know it
+            out = self.back(held, code)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn(f"--task-definition {self.OLD} ", out.calls)
+            self.assertEqual(self.phases(out), [("rolling", None), ("rolling", L.TASK), ("rolling", None)])
+            self.assertEqual(self.put_back(out.keys[L.BACKEND]).keys, {})
+
+    def test_the_services_go_back_whatever_the_old_rules_step_does(self):
+        held = L.mine("rolling", previous=L.PREV, rules_back=self.OLD)
+        bad = [{"AWS_DESCRIBE_TASKS": code} for code in ("1", "3", "78", "None")]
+        for fail in [*bad, {"FAIL_RUN_TASK": "AccessDenied"}, {"FAIL_WAIT": "Max attempts exceeded"}, {"FAIL_GET_OBJECT": "AccessDenied"}]:
+            out = self.back(held, SEQ_DESCRIBE_TASKS="", **fail)
+            self.assertEqual(out.returncode, 1, fail)
+            self.assertIn("::error::The old rules are not published again", out.stdout)
+            self.assertEqual(self.put_back(out.keys[L.BACKEND]).returncode, 0, fail)
+        steps = {s.get("id"): s for s in RELEASE["jobs"]["finish"]["steps"]}
+        self.assertNotIn("rules", steps["rollback"]["if"] + steps["unlock"]["if"])
+        self.assertNotIn("success()", steps["rollback"]["if"] + steps["unlock"]["if"])
+
+    def test_a_hanging_old_rules_task_keeps_the_key_after_the_put_back(self):
+        held = L.mine("rolling", previous=L.PREV, rules_back=self.OLD)
+        left = self.back(held, FAIL_WAIT="Max attempts exceeded").keys[L.BACKEND]
+        after_rollback = json.dumps({k: v for k, v in json.loads(left).items() if k != "previous"} | {"phase": "locked"})
+        for record in (left, after_rollback):   # put back by finish's unlock (a cancelled run), or by its rollback step
+            out = self.finish(record, AWS_DESCRIBE_TASKS=self.RUNNING)
+            self.assertEqual(out.returncode, 1)
+            self.assertEqual(self.phases(out)[-1], ("migrating", L.TASK))
+            self.assertEqual("update-service" in out.calls, record == left)
+
+    def test_a_release_cancelled_right_after_the_rules_step_started_publishes_the_old_rules(self):
+        # Cancelled between run-task and the ARN's write: the task is found by its started-by.
+        held = L.mine("migrating", rules_back=self.OLD)
+        out = self.back(held, self.STOPPED, "0", AWS_LIST_TASKS=L.TASK)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"--task-definition {self.OLD} ", out.calls)
+
+    def test_nothing_is_published_when_the_rules_step_never_started_or_the_key_is_lost(self):
+        lost = L.record(L.REPO, L.RUN, token="e" * 32, scope="backend", rules_back=self.OLD)
+        for held in (L.mine(), L.mine("migrating", migrate_task=L.TASK), lost):
+            out = self.back(held)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertNotIn("run-task", out.calls)
+
+    def test_the_old_rules_step_runs_exactly_when_the_release_did_not_end_well(self):
+        role, back = (step_of("finish", n)["if"] for n in ("A fresh role session for the old rules", "The old image publishes"))
+        self.assertEqual(role, back)
+
+        def runs(watch="skipped", cancelled=False, deploy="failure", guard="success", **inputs):
+            expr = back.replace("cancelled()", repr(cancelled)).replace("needs.deploy.result", repr(deploy))
+            return step_condition(expr, False, {**self.ON, **inputs}, {"guard": guard, "watch": watch})
+        for case in ({}, {"watch": "failure"}, {"deploy": "cancelled", "cancelled": True}, {"watch": "success", "cancelled": True}):
+            self.assertTrue(runs(**case), case)
+        for case in ({"watch": "success"}, {"deploy": "skipped"}, {"guard": "failure"}, {"publish-rules": False}, {"dry-run": True}):
+            self.assertFalse(runs(**case), case)
+
+    def migrate(self, **extra: str):
+        return Migrate().migrate(**{"PUBLISH_RULES": "true", "AWS_REGISTER_TASK_DEFINITION": "", "AWS_DESCRIBE_SERVICES": L.PREV["worker"],
+                                    "AWS_CP": '{"family": "onepeek-preprod-migrate", "containerDefinitions": [{"name": "migrate"}]}',
+                                    "AWS_DESCRIBE_TASK_DEFINITION": "r@old\tsha-" + "2" * 12, **extra})
+
+    def test_migrate_registers_the_old_image_first_and_its_own_revision_last(self):
+        out = self.migrate()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        family = "arn:aws:ecs:ap-south-1:111111111111:task-definition/onepeek-preprod-migrate:"
+        self.assertEqual(out.output.splitlines(), [f"rules-back={family}100", f"revision={family}101"])
+        first = self.migrate(AWS_DESCRIBE_SERVICES="None")   # no worker before this release
+        self.assertEqual(first.output.splitlines(), [f"revision={family}100"])
+
+    def test_the_old_revision_holds_the_live_workers_image_and_commit(self):
+        script = Migrate.script + "\ncat migrate-old.json\n"
+        with unittest.mock.patch.object(Migrate, "script", script):
+            old = json.loads(self.migrate().stdout.splitlines()[-1])
+        self.assertEqual(old["containerDefinitions"][0]["image"], "r@old")
+        self.assertIn({"key": "commit", "value": "sha-" + "2" * 12}, old["tags"])
+
+    def test_off_by_default_nothing_differs(self):
+        self.assertIs(yaml.safe_load(TEXT)[True]["workflow_call"]["inputs"]["publish-rules"]["default"], False)
+        out = self.migrate(PUBLISH_RULES="false")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(out.calls.count("register-task-definition"), 1)
+        self.assertNotIn("--services worker", out.calls)
+        for job in ("prepare", "deploy", "finish"):
+            for st in RELEASE["jobs"][job]["steps"]:
+                if re.search(r"rules", st.get("name", "")):
+                    self.assertIn("inputs.publish-rules", st["if"], st["name"])
+
+    def test_a_dry_run_says_what_would_run_and_runs_nothing(self):
+        out = self.rules(DRY_RUN="true")
+        self.assertEqual((out.returncode, out.calls), (0, ""))
+        self.assertIn("publish-rules", out.stdout)
+
+    def test_it_is_refused_without_migrate(self):
+        st = step_of("prepare", "publish-rules needs migrate")
+        self.assertTrue(step_condition(st["if"], True, {"publish-rules": True, "migrate": False}, {}))
+        self.assertFalse(step_condition(st["if"], True, {"publish-rules": True, "migrate": True}, {}))
+        self.assertEqual(run_step(st["run"], "")[0].returncode, 1)
 
 
 class Rolling(unittest.TestCase):
@@ -2331,6 +2512,8 @@ class JobGraph(unittest.TestCase):
                 # guard is its first step (always(): it also gates the record), so nothing runs before it either way
                 steps = steps[1:next(i for i, s in enumerate(steps) if s.get("id") == "rollback") - 1]
             for s in steps:
+                if name == "finish" and "inputs.publish-rules" in str(s.get("if")):
+                    continue   # the old rules (T435) go out after a cancel too; their condition names the lock-attempt check itself
                 if name == "finish" and fetches_code(s):
                     continue   # only fills _gh, for the unlock, which always runs (T411): it changes nothing, so it gates nothing
                 if s.get("name", "").startswith(RolloutPhases.NAME):
@@ -2386,7 +2569,7 @@ class VerifyRollsBack(unittest.TestCase):
         # previous is recorded right before the rollout: a failed migrate, assets or E7 never rolls back.
         names = [s.get("id") or s.get("name", "") for s in RELEASE["jobs"]["deploy"]["steps"]]
         self.assertEqual(names.index("previous") + 1, names.index("roll"))
-        for before in ("Verify, render, register and run the migrate", "Copy /app/dist/assets", "e7"):  # E7's id
+        for before in ("migrate", "rules", "Copy /app/dist/assets", "e7"):  # migrate, rules, e7: ids
             self.assertLess(names.index(next(n for n in names if n.startswith(before))), names.index("previous"))
         self.assertEqual(RELEASE["jobs"]["deploy"]["outputs"]["previous"], "${{ steps.previous.outputs.previous }}")
 
@@ -2423,6 +2606,8 @@ class VerifyRollsBack(unittest.TestCase):
         for s in steps[1:end + 1]:
             if fetches_code(s):   # the lock's code, for the unlock too, so whatever happened (T411)
                 self.assertIn("always()", s["if"], s["name"])
+            elif "inputs.publish-rules" in s["if"]:   # the old rules (T435): also after a rules step that stopped the release before the rollout
+                self.assertIn("steps.guard.outcome == 'success'", s["if"], s["name"])
             elif s.get("name", "") != "Open an issue naming the failure":   # runs only after the rollback, itself gated
                 self.assertIn("env.VERIFY_RUNS == 'true'", s["if"], s.get("name") or s.get("id"))
         unlock = next(i for i, s in enumerate(steps) if s.get("name", "").startswith("Release the release lock"))

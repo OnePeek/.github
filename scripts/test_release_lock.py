@@ -699,6 +699,8 @@ class Finish(unittest.TestCase):
         for s in steps[1:end + 1]:
             if fetches_code(s):
                 continue   # only fills _gh, which the unlock of a cancelled run needs too (T411)
+            if "inputs.publish-rules" in str(s.get("if", "")):
+                continue   # the old rules go out before the unlock of a cancelled run puts the services back (T435)
             self.assertNotIn("always()", str(s.get("if", "")), s.get("name") or s.get("uses"))
         self.assertNotIn("cancelled()", json.dumps(OPERATE["jobs"]["unlock"]))
         self.assertIn("!cancelled()", steps[end]["if"])
@@ -844,8 +846,8 @@ class Wiring(unittest.TestCase):
     def test_the_lock_token_reaches_only_the_steps_that_write_or_end_the_record(self):
         uses = sorted((job, s["name"]) for job, j in RELEASE["jobs"].items() for s in j.get("steps", [])
                       if "needs.prepare.outputs.token" in json.dumps(env_of(s)))
-        self.assertEqual([j for j, _ in uses], ["deploy", "deploy", "finish", "finish"])
-        self.assertEqual(RELEASE_TEXT.count("needs.prepare.outputs.token"), 4)
+        self.assertEqual([j for j, _ in uses], ["deploy", "deploy", "deploy", "finish", "finish", "finish"])
+        self.assertEqual(RELEASE_TEXT.count("needs.prepare.outputs.token"), 6)   # two of them the rules steps (T435)
 
     def test_operate_takes_and_ends_the_lock_around_its_one_job(self):
         self.assertEqual(needs(OPERATE, "operate"), ["lock"])
@@ -869,7 +871,7 @@ class Wiring(unittest.TestCase):
         # T411: AWS's own retries for infra's lock calls, as onepeek-infra's release sets them (at most 71 s of waiting per call).
         self.assertEqual((LOCKWF["env"]["AWS_RETRY_MODE"], LOCKWF["env"]["AWS_MAX_ATTEMPTS"]), ("standard", "8"))
         self.assertEqual(RELEASE["jobs"]["prepare"]["timeout-minutes"], 142)   # the image lookup (T356 S7)
-        self.assertEqual(RELEASE["jobs"]["finish"]["timeout-minutes"], 150)   # the lock's code and the growth guard (T411); verify's steps too since REL-FAST-2; the delivery probe since T230; API client, tag and notice since T356 S7
+        self.assertEqual(RELEASE["jobs"]["finish"]["timeout-minutes"], 160)   # the old rules (T435); the lock's code and the growth guard (T411); verify's steps too since REL-FAST-2; the delivery probe since T230; API client, tag and notice since T356 S7
         self.assertEqual(OPERATE["jobs"]["lock"]["timeout-minutes"], 135)
         self.assertEqual(OPERATE["jobs"]["unlock"]["timeout-minutes"], 60)
 
@@ -970,8 +972,10 @@ class SameLockEverywhere(unittest.TestCase):
                         callers.setdefault(name, []).append((job, "source"))
         self.assertEqual(callers, {
             "release-ecs": [("prepare", "take"), ("deploy", "source"), ("deploy", "source"), ("deploy", "source"),
+                            ("deploy", "source"),   # the rules step (T435)
                             ("deploy", "source"), ("deploy", "source"),   # the check before the live notice and the watch after it (T411)
-                            ("finish", "source"), ("finish", "phase"), ("finish", "put-back")],
+                            ("finish", "source"), ("finish", "source"),   # the old rules (T435) and the rollback
+                            ("finish", "phase"), ("finish", "put-back")],
             "operate": [("lock", "take"), ("operate", "source"), ("unlock", "put-back")],
             "release-lock": [("lock", "source")]})
 
